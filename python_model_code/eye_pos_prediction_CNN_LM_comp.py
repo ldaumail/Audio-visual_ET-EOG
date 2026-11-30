@@ -136,7 +136,7 @@ for duration, n_samples in sequence_lengths.items():
             train_idx = all_subjects != test_participant
             test_idx  = all_subjects == test_participant
 
-            X_train, x_pos_train = ch.crop_sequences(all_X[train_idx], all_x_pos[train_idx], n_samples)
+            X_train, x_pos_train = ch.crop_sequences(all_X[train_idx], all_x_pos[train_idx], n_samples) #crop to duration desired
             X_test,  x_pos_test  = ch.crop_sequences(all_X[test_idx],  all_x_pos[test_idx],  n_samples)
             x_speed_train, x_speed_test = all_x_speed[train_idx], all_x_speed[test_idx]
             X_train, X_test = X_train.copy(), X_test.copy()      # crop returns views
@@ -191,6 +191,13 @@ for duration, n_samples in sequence_lengths.items():
 summary_df = pd.DataFrame(summary_rows)
 bin_rmse_df = pd.DataFrame(bin_rmse_rows)
 
+part = (summary_df.groupby(["duration", "model", "participant", "speed"], as_index=False)
+        [["rmse_deg", "r2", "r", "slope"]].mean())
+
+wide = part.pivot_table(index=["duration", "participant", "speed"],
+                        columns="model", values="rmse_deg")
+wide["cnn_minus_lr"] = wide["cnn"] - wide["lr_gated"]      # negative = CNN better
+print(wide.groupby(["duration", "speed"])["cnn_minus_lr"].agg(["mean", "sem"]))
 
 # all_true_pos = np.concatenate(all_true_pos)
 # all_pred_pos = np.concatenate(all_pred_pos)
@@ -198,8 +205,58 @@ bin_rmse_df = pd.DataFrame(bin_rmse_rows)
 # all_cv_ids = np.concatenate(all_cv_ids)
 
 #===================================================================================================================================
-# Figure
+# Figures
 #===================================================================================================================================
+# ==================
+# Plot RMSE per speed across cross-validations
+# ================== 
+
+import matplotlib.pyplot as plt
+import os.path as op
+
+# save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
+# n_participants = 6
+# colors = plt.cm.tab10(np.linspace(0, 1, n_participants))
+# participant_colors = {i: colors[i] for i in range(n_participants)}
+# ch.plot_speed_rmse_duration_comparison(results, participant_colors,
+#                                    save_path=save_path,
+#                                    filename="speed_specific_prediction_rmse_by_duration.png")
+
+# ==================
+# Plot binned RMSE per speed across cross-validations/participants
+# ================== 
+import pandas as pd
+# one figure per metric
+mod = 'lr_gated'#'lr_eog' #'lr_gated'#'cnn'
+df = summary_df[summary_df["model"] == mod]
+for m in ["rmse_deg", "r2", "target_sd", "slope", "r"]:
+    ch.plot_summary_metric(df, m, mod, unit="participant",
+                        save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
+
+import pandas as pd
+# one figure per metric
+df = bin_rmse_df[bin_rmse_df["model"] == mod]
+ch.plot_bin_rmse(df, mod, unit="participant",
+                    save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
+
+
+import pandas as pd
+# one figure per metric
+
+ch.plot_bin_rmse_mods(bin_rmse_df, unit="participant",
+                    save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
+
+
+ch.plot_bin_rmse_diff(bin_rmse_df, model_a="cnn", model_b="lr_gated", metric="rmse_deg", duration=2.0,
+    speeds=range(5, 21), unit="participant", cmap="viridis", min_units=3, show_dots=False,
+    save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'),
+    filename=None,
+    ylim=None,
+)
+
+df_ps = ch.pursuit_saccade_by_position(all_X, all_x_pos, all_x_speed, all_subjects,
+                                    n_samples=int(2.0 * fs))
+ch.plot_pursuit_saccade_by_position(df_ps, save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
 #Plot predicted vs true trial traces
 save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
 ch.plot_pred_vs_true(
@@ -232,34 +289,6 @@ ch.plot_pred_vs_true_position_clouds(
     ylim=None,
 )
 
-# ==================
-# Plot RMSE per speed across cross-validations
-# ================== 
-
-import matplotlib.pyplot as plt
-import os.path as op
-
-save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
-n_participants = 6
-colors = plt.cm.tab10(np.linspace(0, 1, n_participants))
-participant_colors = {i: colors[i] for i in range(n_participants)}
-ch.plot_speed_rmse_duration_comparison(results, participant_colors,
-                                   save_path=save_path,
-                                   filename="speed_specific_prediction_rmse_by_duration.png")
-
-import pandas as pd
-# one figure per metric
-mod = 'lr_gated'#'lr_eog' #'lr_gated'#'cnn'
-df = summary_df[summary_df["model"] == mod]
-for m in ["rmse_deg", "r2", "target_sd", "slope", "r"]:
-    ch.plot_summary_metric(df, m, mod, unit="participant",
-                        save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
-
-import pandas as pd
-# one figure per metric
-df = bin_rmse_df[bin_rmse_df["model"] == mod]
-ch.plot_bin_rmse(df, mod, unit="participant",
-                    save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
 
 #===============================================================
 #Plot amount of data beyond +- 30 deg range within training data
