@@ -257,6 +257,7 @@ ch.plot_bin_rmse_diff(bin_rmse_df, model_a="cnn", model_b="lr_gated", metric="rm
 df_ps = ch.pursuit_saccade_by_position(all_X, all_x_pos, all_x_speed, all_subjects,
                                     n_samples=int(2.0 * fs))
 ch.plot_pursuit_saccade_by_position(df_ps, save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
+
 #Plot predicted vs true trial traces
 save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
 ch.plot_pred_vs_true(

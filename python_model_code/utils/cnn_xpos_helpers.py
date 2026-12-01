@@ -560,13 +560,9 @@ def pursuit_saccade_by_position(all_X, all_x_pos, all_x_speed, all_subjects,
                                 bins=np.arange(-20, 25, 5), speeds=None,
                                 min_samples=10):
     """
-    Per participant x position bin:
-      gain          = median(|eye velocity| / target speed) over valid, non-saccade samples
-      saccade_frac  = fraction of valid samples flagged as saccade
-      pursuit_frac  = fraction of valid samples flagged as pursuit
-    Valid = not a blink and |position| <= limit.
-    Position bins are on the Eyelink position of each sample (deg).
-    Returns a long DataFrame (participant, bin, gain, saccade_frac, pursuit_frac, n).
+    Per participant x speed x position bin (every cell is returned).
+    Cells with fewer than min_samples valid samples get NaN for gain,
+    saccade_frac and pursuit_frac (n still reports the sample count).
     """
     T = all_x_pos.shape[-1]
     s0 = max(0, int(np.floor(T / 2 - n_samples / 2)))
@@ -578,61 +574,86 @@ def pursuit_saccade_by_position(all_X, all_x_pos, all_x_speed, all_subjects,
     blink = all_X[:, 2 + eye, sl] > 0
     valid = np.isfinite(pos) & (np.abs(pos) <= limit) & ~blink
 
-    vel = np.gradient(pos, axis=-1) * fs                       # deg/s
+    vel = np.gradient(pos, axis=-1) * fs
     spd = np.asarray(all_x_speed).reshape(len(pos), -1)[:, 0]
-    gain_samp = np.abs(vel) / spd[:, None]                     # per-sample gain
+    good_speed = np.isfinite(spd) & (spd > 0)
+    gain_samp = np.abs(vel) / np.where(good_speed, spd, np.nan)[:, None]
 
-    keep_trial = np.ones(len(pos), bool) if speeds is None else np.isin(spd, speeds)
+    speed_list = np.unique(spd[good_speed]) if speeds is None else np.asarray(speeds)
     centers = (bins[:-1] + bins[1:]) / 2
     subjects = np.asarray(all_subjects)
 
     rows = []
     for part in np.unique(subjects):
-        mp = (subjects == part) & keep_trial
-        p, v, g = pos[mp], valid[mp], gain_samp[mp]
-        sc, pu = sacc[mp], purs[mp]
-        for b in range(len(bins) - 1):
-            inb = v & (p >= bins[b]) & (p < bins[b + 1])
-            n = inb.sum()
-            if n < min_samples:
+        for sp in speed_list:
+            mp = (subjects == part) & good_speed & (spd == sp)
+            if not mp.any():
                 continue
-            smooth = inb & ~sc
-            rows.append(dict(
-                participant=part, bin=centers[b], n=int(n),
-                gain=np.median(g[smooth]) if smooth.sum() >= min_samples else np.nan,
-                saccade_frac=sc[inb].mean(),
-                pursuit_frac=pu[inb].mean()))
+            p, v, g = pos[mp], valid[mp], gain_samp[mp]
+            sc, pu = sacc[mp], purs[mp]
+            for b in range(len(bins) - 1):
+                inb = v & (p >= bins[b]) & (p < bins[b + 1])
+                n = int(inb.sum())
+                smooth = inb & ~sc
+                enough = n >= min_samples
+                rows.append(dict(
+                    participant=part, speed=sp, bin=centers[b], n=n,
+                    gain=(np.median(g[smooth])
+                          if enough and smooth.sum() >= min_samples else np.nan),
+                    saccade_frac=sc[inb].mean() if enough else np.nan,
+                    pursuit_frac=pu[inb].mean() if enough else np.nan))
     return pd.DataFrame(rows)
 
+import os
+import os.path as op
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
 
-def plot_pursuit_saccade_by_position(df, min_participants=3, color="tab:blue",
-                                     show_dots=True, save_path=None,
+def plot_pursuit_saccade_by_position(df, min_participants=3, speeds=range(5, 21),
+                                     cmap="viridis", show_dots=False,
+                                     save_path=None,
                                      filename="pursuit_saccade_by_position.png"):
+    speeds = list(speeds)
+    norm = Normalize(vmin=min(speeds), vmax=max(speeds))
+    cm = plt.get_cmap(cmap)
     metrics = [("gain", "Velocity gain (|eye vel| / target speed)", 1.0),
                ("saccade_frac", "Saccade fraction", None),
                ("pursuit_frac", "Smooth pursuit fraction", None)]
 
-    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(8, 11))
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(9, 11))
     for ax, (col, label, ref) in zip(axes, metrics):
-        g = df.groupby("bin")[col]
-        st = g.agg(["mean", "std", "count"])
-        st = st[st["count"] >= min_participants]
-        sem = st["std"] / np.sqrt(st["count"])
+        for sp in speeds:
+            ds = df[df["speed"] == sp]
+            if ds.empty:
+                continue
+            st = ds.groupby("bin")[col].agg(["mean", "std", "count"])  # NaNs ignored
+            st = st[st["count"] >= min_participants]
+            if st.empty:
+                continue
+            sem = st["std"] / np.sqrt(st["count"])
+            c = cm(norm(sp))
+            ax.plot(st.index, st["mean"], "-o", color=c, linewidth=1.8, markersize=4)
+            ax.fill_between(st.index, st["mean"] - sem, st["mean"] + sem,
+                            color=c, alpha=0.15, linewidth=0)
+            if show_dots:
+                dd = ds[ds["bin"].isin(st.index)]
+                ax.scatter(dd["bin"], dd[col], s=10, color=c, alpha=0.4)
+            if col == "gain":
+                ax.set_ylim([0, 1.5])
 
-        if show_dots:
-            d = df[df["bin"].isin(st.index)]
-            ax.scatter(d["bin"], d[col], s=25, color="gray", alpha=0.5, zorder=2)
-        ax.errorbar(st.index, st["mean"], yerr=sem, fmt="-o", color=color,
-                    linewidth=2, capsize=4, zorder=3)
         if ref is not None:
             ax.axhline(ref, color="gray", linestyle="--", linewidth=1)
         ax.set_ylabel(label, fontsize=12)
         ax.grid(alpha=0.3)
 
     axes[-1].set_xlabel("Eye position bin center (deg)", fontsize=12)
-    fig.suptitle("2 s windows: mean ± SEM across participants (dots = participants)",
+    fig.suptitle("2 s windows: mean ± SEM across participants, one line per target speed",
                  fontsize=14, fontweight="bold")
-    plt.tight_layout(rect=[0, 0, 1, 0.97])
+    plt.tight_layout(rect=[0, 0, 0.9, 0.97])
+    cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cm), ax=axes, pad=0.02)
+    cbar.set_label("Target speed (deg/s)", fontsize=12)
 
     if save_path is not None:
         os.makedirs(save_path, exist_ok=True)
