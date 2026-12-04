@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import os.path as op
 import sys
-from sklearn.linear_model import LinearRegression
+
 current_dir = op.dirname(op.abspath(__file__))
 sys.path.append(current_dir)
 import utils.cnn_xpos_helpers as ch
@@ -85,21 +85,18 @@ def feat_gated(X, e):                                              # same gating
                      eog * X[:, 4 + e, :],
                      eog * X[:, 6 + e, :]], axis=-1)               # (N, T, 3)
 
-FEATURES = {"lr_eog": feat_eog, "lr_gated": feat_gated}
+def lagged_features(F, lags=12):
+    """F: (N, T, C) -> (N, T, C*(2*lags+1)), zero-padded at the edges like the CNN."""
+    N, T, C = F.shape
+    Fp = np.pad(F, ((0, 0), (lags, lags), (0, 0)))
+    return np.concatenate([Fp[:, k:k + T, :] for k in range(2 * lags + 1)], axis=-1)
 
-def fit_predict_lr(feat_fn, X_train, y_train_norm, valid_train, X_test):
-    """One LinearRegression per eye, fit on valid samples only. Returns (N_test, 2, T) predictions."""
-    N, _, T = X_test.shape
-    pred = np.zeros((N, 2, T))
-    for e in range(2):
-        Ftr = feat_fn(X_train, e)
-        nf = Ftr.shape[-1] #features count
-        Ftr = Ftr.reshape(-1, nf)
-        ytr = y_train_norm[:, e, :].reshape(-1)
-        v = valid_train[:, e, :].reshape(-1)
-        lr = LinearRegression().fit(Ftr[v], ytr[v])
-        pred[:, e, :] = lr.predict(feat_fn(X_test, e).reshape(-1, nf)).reshape(N, T)
-    return pred
+def feat_gated_lagged(X, e, lags=12):
+    eog = X[:, e, :]
+    G = np.stack([eog * X[:, 2 + e, :], eog * X[:, 4 + e, :], eog * X[:, 6 + e, :]], axis=-1)
+    return lagged_features(G, lags)
+
+FEATURES = {"lr_eog": feat_eog, "lr_gated": feat_gated, "lr_lagged": feat_gated_lagged} #"lr_eog": feat_eog, 
 
 def evaluate(pred, true_norm, true_deg, speed, test_mask, xpos_mean, xpos_std):
     valid = ~test_mask
@@ -165,7 +162,10 @@ for duration, n_samples in sequence_lengths.items():
 
             pred_by_model = {"cnn": pred_cnn}
             for name, fn in FEATURES.items():
-                pred_by_model[name] = fit_predict_lr(fn, X_train, y_train_norm, ~train_mask, X_test)
+                if name in ("lr_gated", "lr_eog"):
+                    pred_by_model[name] = ch.fit_predict_lr(fn, X_train, y_train_norm, ~train_mask, X_test)
+                elif name in ("lr_lagged"):
+                    pred_by_model[name] = ch.fit_predict_ridge(fn, X_train, y_train_norm, ~train_mask, X_test)
 
             # ---------- evaluation (same data, same mask, same metrics for all) ----------
             for name, pred in pred_by_model.items():
@@ -241,7 +241,7 @@ ch.plot_bin_rmse(df, mod, unit="participant",
 
 
 import pandas as pd
-# one figure per metric
+# one figure per model
 
 ch.plot_bin_rmse_mods(bin_rmse_df, unit="participant",
                     save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
@@ -253,10 +253,29 @@ ch.plot_bin_rmse_diff(bin_rmse_df, model_a="cnn", model_b="lr_gated", metric="rm
     filename=None,
     ylim=None,
 )
-
+#=====================================================
+#Saccades, smooth pursuit, velocity gain
+#=====================================================
 df_ps = ch.pursuit_saccade_by_position(all_X, all_x_pos, all_x_speed, all_subjects,
                                     n_samples=int(2.0 * fs))
 ch.plot_pursuit_saccade_by_position(df_ps, save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
+
+
+sp, b_lo, b_hi = 10, -20, -15
+T = all_x_pos.shape[-1]; s0 = max(0, int(np.floor(T/2 - n_samples/2)))
+pos = all_x_pos[:, 0, s0:s0+n_samples]
+spd = np.asarray(all_x_speed).reshape(len(pos), -1)[:, 0]
+inb = (pos >= b_lo) & (pos < b_hi) & (spd[:, None] == sp)
+for part in np.unique(all_subjects):
+    m = inb[all_subjects == part]
+    print(part, "samples:", m.sum(), "trials:", m.any(axis=1).sum())
+#======================================================
+# Valid samples per speed
+#======================================================
+df_n = valid_samples_by_position(all_X, all_x_pos, all_x_speed, all_x_dir, all_subjects,
+                                 n_samples=int(2.0 * fs), axis="target", eye_tol=10)
+plot_valid_samples_by_position(df_n, measure="valid_frac",
+                               save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
 
 #Plot predicted vs true trial traces
 save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')

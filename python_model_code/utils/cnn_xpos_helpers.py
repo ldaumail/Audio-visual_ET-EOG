@@ -125,6 +125,9 @@ def load_mat_data(filepath):
     return X, x_pos, x_dir, x_speed
 
 
+###---------------------------------------------------------------------
+# Load padded data 
+###
 #-----------------------------------------------
 # Load data 1 eye at a time
 #-----------------------------------------------
@@ -374,6 +377,7 @@ def crop_sequences(X, x_pos, n_samples):
 # Model Training
 #--------------------------------------------
 
+#CNN
 from torch.utils.data import DataLoader
 import torch.optim as optim
 
@@ -454,8 +458,39 @@ def get_network_output(model, dataset, batch_size=32):
 
     return pred_pos, x_pos_norm, x_speed
 
+#Linear regression
+from sklearn.linear_model import LinearRegression
 
+def fit_predict_lr(feat_fn, X_train, y_train_norm, valid_train, X_test):
+    """One LinearRegression per eye, fit on valid samples only. Returns (N_test, 2, T) predictions."""
+    N, _, T = X_test.shape
+    pred = np.zeros((N, 2, T))
+    for e in range(2):
+        Ftr = feat_fn(X_train, e)
+        nf = Ftr.shape[-1] #features count
+        Ftr = Ftr.reshape(-1, nf)
+        ytr = y_train_norm[:, e, :].reshape(-1)
+        v = valid_train[:, e, :].reshape(-1)
+        lr = LinearRegression().fit(Ftr[v], ytr[v])
+        pred[:, e, :] = lr.predict(feat_fn(X_test, e).reshape(-1, nf)).reshape(N, T)
+    return pred
 
+#Ridge regression
+
+from sklearn.linear_model import Ridge
+def fit_predict_ridge(feat_fn, X_train, y_train_norm, valid_train, X_test):
+    """One LinearRegression per eye, fit on valid samples only. Returns (N_test, 2, T) predictions."""
+    N, _, T = X_test.shape
+    pred = np.zeros((N, 2, T))
+    for e in range(2):
+        Ftr = feat_fn(X_train, e)
+        nf = Ftr.shape[-1] #features count
+        Ftr = Ftr.reshape(-1, nf)
+        ytr = y_train_norm[:, e, :].reshape(-1)
+        v = valid_train[:, e, :].reshape(-1)
+        lr = Ridge(alpha=1.0).fit(Ftr[v], ytr[v])
+        pred[:, e, :] = lr.predict(feat_fn(X_test, e).reshape(-1, nf)).reshape(N, T)
+    return pred
 #===============================================
 #Training and prediction results analysis
 #===============================================
@@ -548,6 +583,8 @@ def get_network_cat_performance(pred_out, targets, n_classes):
 #===============================================
 # Data Analysis
 #===============================================
+
+#Saccades, smooth pursuit, velocity gain
 import os
 import os.path as op
 import numpy as np
@@ -577,7 +614,7 @@ def pursuit_saccade_by_position(all_X, all_x_pos, all_x_speed, all_subjects,
     vel = np.gradient(pos, axis=-1) * fs
     spd = np.asarray(all_x_speed).reshape(len(pos), -1)[:, 0]
     good_speed = np.isfinite(spd) & (spd > 0)
-    gain_samp = np.abs(vel) / np.where(good_speed, spd, np.nan)[:, None]
+    gain_samp = np.abs(vel) / np.where(good_speed, spd, np.nan)[:, None] #elementwise if/else: if good_speed is true, keeps spd, else adds a np.nan, and [:, None] adds a new axis (n_trials,1)
 
     speed_list = np.unique(spd[good_speed]) if speeds is None else np.asarray(speeds)
     centers = (bins[:-1] + bins[1:]) / 2
@@ -592,10 +629,11 @@ def pursuit_saccade_by_position(all_X, all_x_pos, all_x_speed, all_subjects,
             p, v, g = pos[mp], valid[mp], gain_samp[mp]
             sc, pu = sacc[mp], purs[mp]
             for b in range(len(bins) - 1):
-                inb = v & (p >= bins[b]) & (p < bins[b + 1])
+                inb = v & (p >= bins[b]) & (p < bins[b + 1]) 
                 n = int(inb.sum())
                 smooth = inb & ~sc
-                enough = n >= min_samples
+                n_trials = int(inb.any(axis=1).sum())
+                enough = (n >= min_samples) and (n_trials >= 3)
                 rows.append(dict(
                     participant=part, speed=sp, bin=centers[b], n=n,
                     gain=(np.median(g[smooth])
@@ -641,7 +679,7 @@ def plot_pursuit_saccade_by_position(df, min_participants=3, speeds=range(5, 21)
                 dd = ds[ds["bin"].isin(st.index)]
                 ax.scatter(dd["bin"], dd[col], s=10, color=c, alpha=0.4)
             if col == "gain":
-                ax.set_ylim([0, 1.5])
+                ax.set_ylim([0, 2])
 
         if ref is not None:
             ax.axhline(ref, color="gray", linestyle="--", linewidth=1)
@@ -659,6 +697,219 @@ def plot_pursuit_saccade_by_position(df, min_participants=3, speeds=range(5, 21)
         os.makedirs(save_path, exist_ok=True)
         plt.savefig(op.join(save_path, filename), dpi=300, bbox_inches="tight")
     plt.show()
+
+# Number of Valid samples
+import os
+import os.path as op
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
+
+
+def valid_samples_by_position(all_X, all_x_pos, all_x_speed, all_x_dir, all_subjects,
+                              n_samples, fs=125, limit=30, eye=0,
+                              bins=np.arange(-20, 25, 5),
+                              axis="target", eye_tol=None, flip_dir=False):
+    """
+    Valid samples per participant x speed x position bin.
+
+    axis="target": bins are on the target position (deg), computed from timing.
+    axis="eye":    bins are on the Eyelink position (previous behaviour).
+    eye_tol:       if set, a sample is valid only if |eye - target| <= eye_tol (deg),
+                   which removes tracker artifacts far from the target.
+    flip_dir:      set True if positive eye position = leftward in your setup.
+
+    Columns: n_valid, n_per_trial, n_possible, valid_frac.
+    With axis="target", bins the target never reaches at that speed get NaN
+    (not 0). valid_frac = n_valid / n_possible (share of the time the target
+    spent in that bin that has valid eye data).
+    """
+    T = all_x_pos.shape[-1]
+    s0 = max(0, int(np.floor(T / 2 - n_samples / 2)))
+    idx = np.arange(s0, s0 + n_samples)
+    sl = slice(s0, s0 + n_samples)
+
+    pos = all_x_pos[:, eye, sl]
+    blink = all_X[:, 2 + eye, sl] > 0
+    spd = np.asarray(all_x_speed).reshape(len(pos), -1)[:, 0]
+    good_speed = np.isfinite(spd) & (spd > 0)
+
+    # target position per sample: 0 at the window centre, +/- speed * time
+    dirsign = np.where(np.asarray(all_x_dir).reshape(len(pos), -1)[:, 0] == 1, 1.0, -1.0)
+    if flip_dir:
+        dirsign = -dirsign
+    t_rel = (idx - T / 2) / fs
+    tpos = dirsign[:, None] * np.where(good_speed, spd, np.nan)[:, None] * t_rel[None, :]
+
+    valid = np.isfinite(pos) & (np.abs(pos) <= limit) & ~blink
+    if eye_tol is not None:
+        valid &= np.abs(pos - tpos) <= eye_tol
+
+    xvar = tpos if axis == "target" else pos
+    subjects = np.asarray(all_subjects)
+    centers = (bins[:-1] + bins[1:]) / 2
+    last = len(bins) - 2
+
+    rows = []
+    for part in np.unique(subjects):
+        for sp in np.unique(spd[good_speed]):
+            mp = (subjects == part) & good_speed & (spd == sp)
+            n_trials = int(mp.sum())
+            if n_trials == 0:
+                continue
+            x, v = xvar[mp], valid[mp]
+            for b in range(len(bins) - 1):
+                upper = (x <= bins[b + 1]) if b == last else (x < bins[b + 1])
+                in_bin = np.isfinite(x) & (x >= bins[b]) & upper
+                n_valid = int((in_bin & v).sum())
+                if axis == "target":
+                    n_possible = int(in_bin.sum())      # time the target is in the bin
+                    if n_possible == 0:                 # never reached at this speed
+                        rows.append(dict(participant=part, speed=sp, bin=centers[b],
+                                         n_trials=n_trials, n_valid=np.nan,
+                                         n_per_trial=np.nan, n_possible=0,
+                                         valid_frac=np.nan))
+                        continue
+                    frac = n_valid / n_possible
+                else:
+                    n_possible, frac = np.nan, np.nan
+                rows.append(dict(participant=part, speed=sp, bin=centers[b],
+                                 n_trials=n_trials, n_valid=n_valid,
+                                 n_per_trial=n_valid / n_trials,
+                                 n_possible=n_possible, valid_frac=frac))
+    return pd.DataFrame(rows)
+
+
+def plot_valid_samples_by_position(df, measure="n_per_trial", speeds=range(5, 21),
+                                   xlabel="Target position bin center (deg)",
+                                   cmap="viridis", show_dots=False,
+                                   save_path=None,
+                                   filename="valid_samples_by_target_position.png"):
+    """measure: "n_per_trial", "n_valid" or "valid_frac"."""
+    labels = {"n_per_trial": "Valid samples per trial",
+              "n_valid": "Valid samples (total)",
+              "valid_frac": "Fraction of samples with valid eye data"}
+    speeds = list(speeds)
+    norm = Normalize(vmin=min(speeds), vmax=max(speeds))
+    cm = plt.get_cmap(cmap)
+    centers = np.sort(df["bin"].unique())
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+    for sp in speeds:
+        ds = df[df["speed"] == sp]
+        if ds.empty:
+            continue
+        st = ds.groupby("bin")[measure].agg(["mean", "std", "count"]).reindex(centers)
+        sem = st["std"] / np.sqrt(st["count"])
+        c = cm(norm(sp))
+        ax.plot(st.index, st["mean"], "-o", color=c, linewidth=1.8, markersize=4)
+        ax.fill_between(st.index, st["mean"] - sem, st["mean"] + sem,
+                        color=c, alpha=0.15, linewidth=0)
+        if show_dots:
+            ax.scatter(ds["bin"], ds[measure], s=10, color=c, alpha=0.4)
+
+    ax.set_xlabel(xlabel, fontsize=12)
+    ax.set_ylabel(labels[measure], fontsize=12)
+    ax.grid(alpha=0.3)
+    ax.set_title("2 s windows: mean ± SEM across participants",
+                 fontsize=13, fontweight="bold")
+    plt.tight_layout(rect=[0, 0, 0.9, 1])
+    cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cm), ax=ax, pad=0.02)
+    cbar.set_label("Target speed (deg/s)", fontsize=12)
+
+    if save_path is not None:
+        os.makedirs(save_path, exist_ok=True)
+        plt.savefig(op.join(save_path, filename), dpi=300, bbox_inches="tight")
+    plt.show()
+# import os
+# import os.path as op
+# import numpy as np
+# import pandas as pd
+# import matplotlib.pyplot as plt
+# from matplotlib.cm import ScalarMappable
+# from matplotlib.colors import Normalize
+
+
+# def valid_samples_by_position(all_X, all_x_pos, all_x_speed, all_subjects,
+#                               n_samples, limit=30, eye=0,
+#                               bins=np.arange(-20, 25, 5), per_trial=True):
+#     """
+#     Number of valid samples per participant x speed x position bin.
+#     Valid = not a blink and |position| <= limit (same rule as the other analyses).
+#     per_trial=True: count divided by the participant's number of trials at that speed.
+#     Zeros are kept (0 valid samples in a well-defined cell is a real result).
+#     """
+#     T = all_x_pos.shape[-1]
+#     s0 = max(0, int(np.floor(T / 2 - n_samples / 2)))
+#     sl = slice(s0, s0 + n_samples)
+
+#     pos = all_x_pos[:, eye, sl]
+#     blink = all_X[:, 2 + eye, sl] > 0
+#     valid = np.isfinite(pos) & (np.abs(pos) <= limit) & ~blink
+
+#     spd = np.asarray(all_x_speed).reshape(len(pos), -1)[:, 0]
+#     good_speed = np.isfinite(spd) & (spd > 0)
+#     subjects = np.asarray(all_subjects)
+#     centers = (bins[:-1] + bins[1:]) / 2
+
+#     rows = []
+#     for part in np.unique(subjects):
+#         for sp in np.unique(spd[good_speed]):
+#             mp = (subjects == part) & good_speed & (spd == sp)
+#             n_trials = int(mp.sum())
+#             if n_trials == 0:
+#                 continue
+#             p, v = pos[mp], valid[mp]
+#             for b in range(len(bins) - 1):
+#                 inb = v & (p >= bins[b]) & (p < bins[b + 1])
+#                 n = int(inb.sum())
+#                 rows.append(dict(participant=part, speed=sp, bin=centers[b],
+#                                  n_trials=n_trials, n_valid=n,
+#                                  n_per_trial=n / n_trials))
+#     return pd.DataFrame(rows)
+
+
+# def plot_valid_samples_by_position(df, per_trial=True, speeds=range(5, 21),
+#                                    cmap="viridis", show_dots=False,
+#                                    save_path=None,
+#                                    filename="valid_samples_by_position.png"):
+#     col = "n_per_trial" if per_trial else "n_valid"
+#     ylabel = "Valid samples per trial" if per_trial else "Valid samples (total)"
+#     speeds = list(speeds)
+#     norm = Normalize(vmin=min(speeds), vmax=max(speeds))
+#     cm = plt.get_cmap(cmap)
+#     centers = np.sort(df["bin"].unique())
+
+#     fig, ax = plt.subplots(figsize=(9, 5))
+#     for sp in speeds:
+#         ds = df[df["speed"] == sp]
+#         if ds.empty:
+#             continue
+#         st = ds.groupby("bin")[col].agg(["mean", "std", "count"]).reindex(centers)
+#         sem = st["std"] / np.sqrt(st["count"])
+#         c = cm(norm(sp))
+#         ax.plot(st.index, st["mean"], "-o", color=c, linewidth=1.8, markersize=4)
+#         ax.fill_between(st.index, st["mean"] - sem, st["mean"] + sem,
+#                         color=c, alpha=0.15, linewidth=0)
+#         if show_dots:
+#             ax.scatter(ds["bin"], ds[col], s=10, color=c, alpha=0.4)
+
+#     ax.set_xlabel("Eye position bin center (deg)", fontsize=12)
+#     ax.set_ylabel(ylabel, fontsize=12)
+#     ax.grid(alpha=0.3)
+#     ax.set_title("2 s windows: valid samples per position bin "
+#                  "(mean ± SEM across participants)", fontsize=13, fontweight="bold")
+#     plt.tight_layout(rect=[0, 0, 0.9, 1])
+#     cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cm), ax=ax, pad=0.02)
+#     cbar.set_label("Target speed (deg/s)", fontsize=12)
+
+#     if save_path is not None:
+#         os.makedirs(save_path, exist_ok=True)
+#         plt.savefig(op.join(save_path, filename), dpi=300, bbox_inches="tight")
+#     plt.show()
+
 
 #===================================================
 ### Figures
