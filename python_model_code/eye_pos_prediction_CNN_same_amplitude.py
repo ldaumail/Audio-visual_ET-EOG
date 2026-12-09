@@ -121,7 +121,7 @@ participants = sorted(participants)              # fixed order
 MODELS = ["cnn", *FEATURES.keys()]
 n_subj, n_cvit, n_speeds = len(participants), 5, 16
 
-summary_rows, bin_rmse_rows = [], []
+summary_rows, bin_rmse_rows, abl_rows = [], [], []
 perf_overall = {}          # perf_overall[duration][model] -> (n_subj, n_cvit)
 perf_speed = {}            # perf_speed[duration][model]   -> (n_subj, n_speeds, n_cvit)
 preds = {}                 # preds[duration][model] -> list of unmasked predictions
@@ -177,7 +177,13 @@ for it in range(n_cvit):
         model, history = ch.train_model(train_ds)
         pred_cnn, _, _ = ch.get_network_output(model, test_ds)
         training_loss[t, it] = history["train_loss"][-1]
-
+        #test ablation effect
+        abl_rmse = ch.ablate_rmse(model, test_ds, scale=xpos_std)   # RMSE in degrees
+        for (stream, s), r in abl_rmse.items():
+            abl_rows.append(dict(model="cnn", iteration=it, participant=test_participant,
+                                stream=stream or "none",            # None = no ablation (baseline)
+                                speed=float(s), rmse=r))
+            
         pred_by_model = {"cnn": pred_cnn}
         for name, fn in FEATURES.items():
             if name in ("lr_gated", "lr_eog"):
@@ -188,8 +194,7 @@ for it in range(n_cvit):
 
         # ---------- evaluation (same data, same mask, same metrics for all) ----------
         for name, pred in pred_by_model.items():
-            overall, per_sp, summ, bins = evaluate(
-                pred, y_test_norm, x_pos_test, x_speed_test, test_mask, xpos_mean, xpos_std)
+            overall, per_sp, summ, bins = evaluate(pred, y_test_norm, x_pos_test, x_speed_test, test_mask, xpos_mean, xpos_std)
             perf_overall[name][t, it] = overall
             perf_speed[name][t, :, it] = per_sp
             for speed, metrics in summ.items():
@@ -209,14 +214,15 @@ preds["test_mask"]  = np.concatenate(mask_list)
 
 summary_df = pd.DataFrame(summary_rows)
 bin_rmse_df = pd.DataFrame(bin_rmse_rows)
+abl_df = pd.DataFrame(abl_rows)
 
-part = (summary_df.groupby(["model", "participant", "speed"], as_index=False)
-        [["rmse_deg", "r2", "r", "slope"]].mean())
+# part = (summary_df.groupby(["model", "participant", "speed"], as_index=False)
+#         [["rmse_deg", "r2", "r", "slope"]].mean())
 
-wide = part.pivot_table(index=["participant", "speed"],
-                        columns="model", values="rmse_deg")
-wide["cnn_minus_lr"] = wide["cnn"] - wide["lr_gated"]      # negative = CNN better
-print(wide.groupby(["speed"])["cnn_minus_lr"].agg(["mean", "sem"]))
+# wide = part.pivot_table(index=["participant", "speed"],
+#                         columns="model", values="rmse_deg")
+# wide["cnn_minus_lr"] = wide["cnn"] - wide["lr_gated"]      # negative = CNN better
+# print(wide.groupby(["speed"])["cnn_minus_lr"].agg(["mean", "sem"]))
 
 # all_true_pos = np.concatenate(all_true_pos)
 # all_pred_pos = np.concatenate(all_pred_pos)
@@ -257,13 +263,13 @@ import pandas as pd
 
 ch.plot_bin_rmse_mods(bin_rmse_df, unit="participant",
                     save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'),
-                    filename= "bin_rmse_participants_amplitude_all_models.png") #
+                    filename= "bin_rmse_wieghted_participants_amplitude_all_models.png") #
 
 
 ch.plot_bin_rmse_diff(bin_rmse_df, model_a="cnn", model_b="lr_lagged", metric="rmse_deg",
     speeds=range(5, 21), unit="participant", cmap="viridis", min_units=3, show_dots=False,
     save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'),
-    filename="bin_rmse_diff_participants_amplitude_all_models.png",
+    filename="bin_rmse_weighted_diff_participants_amplitude_all_models.png",
     ylim=None,
 )
 #=====================================================
@@ -274,74 +280,13 @@ df_ps = ch.pursuit_saccade_by_position(all_X, all_x_pos, all_x_speed, all_subjec
 ch.plot_pursuit_saccade_by_position(df_ps, save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
 
 
-sp, b_lo, b_hi = 10, -20, -15
-T = all_x_pos.shape[-1]; s0 = max(0, int(np.floor(T/2 - n_samples/2)))
-pos = all_x_pos[:, 0, s0:s0+n_samples]
-spd = np.asarray(all_x_speed).reshape(len(pos), -1)[:, 0]
-inb = (pos >= b_lo) & (pos < b_hi) & (spd[:, None] == sp)
-for part in np.unique(all_subjects):
-    m = inb[all_subjects == part]
-    print(part, "samples:", m.sum(), "trials:", m.any(axis=1).sum())
-#======================================================
-# Valid samples per speed
-#======================================================
-df_n = valid_samples_by_position(all_X, all_x_pos, all_x_speed, all_x_dir, all_subjects,
-                                 n_samples=int(2.0 * fs), axis="target", eye_tol=10)
-plot_valid_samples_by_position(df_n, measure="valid_frac",
-                               save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
 
-#Plot predicted vs true trial traces
-save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
-ch.plot_pred_vs_true(
-    all_true_pos[3600:3610,:,:],
-    all_pred_pos[3600:3610,:,:],
-    subjects=None,
-    save_path= save_path,
-    save_name = "pred_vs_true_trials_validmask.png",
-    channel_idx=0,
-    time=None,
-    max_trials=20          # avoid plotting hundreds
-
-)
-
-#Plot predicted as a function of true trial traces, for each speed.
-save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
-
-ch.plot_pred_vs_true_position_clouds(
-    results,
-    speeds=None,
-    durations=None,
-    subjects=None,
-    max_trials=None,
-    channel_idx=0,
-    save_path=save_path,
-    filename="predicted_vs_true_position_clouds_inf.png",
-    alpha=0.08,
-    point_size=5,
-    xlim=None,
-    ylim=None,
-)
-
-
-#===============================================================
-#Plot amount of data beyond +- 30 deg range within training data
-#===============================================================
-
-import os
-import matplotlib.pyplot as plt
-
-save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
-
-ch.plot_invalid_values(
-    test_data,
-    speeds=None,
-    durations=None,
-    channel_idx=0,
-    save_path=save_path,
-    filename="invalid_test_values_per_trial.png",
-)
-
-
+abl_df = pd.DataFrame(abl_rows)
+baseline = abl_df[abl_df.stream == "none"]
+ablated  = abl_df[abl_df.stream != "none"]
+save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
+fig, axes, abl_summary = ch.plot_ablation(ablated, baseline, title="CNN stream ablation", save_path = save_path, save_name = "channel_ablation_baseline_comparisons_cnn.png")
+fig, axes, _ = ch.plot_ablation(ablated, baseline, relative=True, save_path = save_path, save_name = "channel_ablation_baseline_comparisons_cnn_relative.png")    # % change version
 #### Plot training data ! here we need to check if normalization impacted some trials.
 
 # ------------------------------------------------------------

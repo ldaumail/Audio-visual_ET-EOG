@@ -290,6 +290,9 @@ def train_model(dataset):
 
     return model, history
 
+#--------------------------------------------
+# Model Testing
+#--------------------------------------------
 #Predict eye position with test data
 def get_network_output(model, dataset, batch_size=32):
     loader = DataLoader(dataset, batch_size=batch_size)
@@ -326,6 +329,110 @@ def get_network_output(model, dataset, batch_size=32):
 
     return pred_pos, x_pos_norm, x_speed
 
+def ablate_rmse(model, dataset, streams=("blink", "sacc", "pursuit"),
+                batch_size=32, scale=1.0):
+    """
+    dataset: EOGDataset (X, x_pos_norm, x_pos, x_speed, valid_mask/weights)
+    scale:   pass xpos_std to get RMSE in degrees instead of normalized units
+    Returns {(stream_or_None, speed): RMSE}; None = no ablation (baseline).
+    """
+    loader = DataLoader(dataset, batch_size=batch_size)
+    idx = {"blink": 2, "sacc": 4, "pursuit": 6}
+
+    y_norm = dataset.x_pos_norm.numpy()               # (N, 2, T)
+    valid  = dataset.valid_mask.numpy() > 0           # float weights/mask -> bool
+    speed  = dataset.x_speed.numpy()                  # (N,)
+
+    model.eval()
+    res = {}
+    for name in (None, *streams):
+        preds = []
+        with torch.no_grad():
+            for X, *_ in loader:
+                X = X.clone()                         # don't modify the dataset's tensor
+                if name:                              # zero that event-code pair -> gated EOG = 0
+                    X[:, idx[name]:idx[name] + 2, :] = 0
+                preds.append(model(X).cpu())
+        p = torch.cat(preds).numpy()                  # (N, 2, T), same trial order as dataset
+
+        for s in np.unique(speed):
+            m = speed == s
+            v = valid[m]
+            res[(name, s)] = scale * np.sqrt(np.mean((p[m][v] - y_norm[m][v]) ** 2))
+    return res
+
+
+#ablation results
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+def plot_ablation(abl_rmse, baseline, keys=("participant", "iteration", "speed"),
+                  relative=False, show_subjects=True, title=None, save_path=None, save_name=None):
+    """
+    abl_rmse : DataFrame with columns participant, iteration, speed, stream, rmse
+               (ablated runs only, e.g. stream in {"blink", "sacc", "pursuit"})
+    baseline : DataFrame with columns participant, iteration, speed, rmse (no ablation)
+    relative : if True, panel B shows the % change from baseline instead of degrees
+    Returns (fig, axes, summary) where summary holds mean/sem per stream and speed.
+    """
+    keys = list(keys)
+    abl = abl_rmse.drop(columns=["rmse_base", "delta"], errors="ignore")
+    base = baseline[keys + ["rmse"]].rename(columns={"rmse": "rmse_base"})
+    df = abl.merge(base, on=keys, how="inner")           # pair each ablation with its own fold's baseline
+    df["delta"] = df["rmse"] - df["rmse_base"]
+    if relative:
+        df["delta"] = 100 * df["delta"] / df["rmse_base"]
+
+    # 1) average iterations within participant, 2) mean ± SEM across participants
+    subj = df.groupby(["participant", "stream", "speed"], as_index=False)[["rmse", "delta"]].mean()
+    base_subj = baseline.groupby(["participant", "speed"], as_index=False)["rmse"].mean()
+
+    def mean_sem(d, col):
+        g = d.groupby("speed")[col].agg(["mean", "sem"])
+        return g.index.values, g["mean"].values, g["sem"].fillna(0).values   # sem is NaN with 1 participant
+
+    streams = sorted(subj["stream"].unique())
+    colors = dict(zip(streams, plt.cm.tab10.colors))
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+
+    # ---- A: RMSE per condition ----
+    ax = axes[0]
+    x, m, s = mean_sem(base_subj, "rmse")
+    ax.errorbar(x, m, yerr=s, color="k", marker="o", lw=2, capsize=3, label="baseline")
+    for st in streams:
+        x, m, s = mean_sem(subj[subj.stream == st], "rmse")
+        ax.errorbar(x, m, yerr=s, color=colors[st], marker="o", capsize=3, label=f"no {st}")
+    ax.set(xlabel="Target speed (deg/s)", ylabel="RMSE (deg)", title="A. RMSE with each stream removed")
+    ax.legend(frameon=False)
+    ax.grid(alpha=0.3)
+
+    # ---- B: cost of each ablation (ablated − baseline) ----
+    ax = axes[1]
+    for st in streams:
+        d = subj[subj.stream == st]
+        if show_subjects:
+            for _, dp in d.groupby("participant"):
+                dp = dp.sort_values("speed")
+                ax.plot(dp["speed"], dp["delta"], color=colors[st], alpha=0.2, lw=0.8)
+        x, m, s = mean_sem(d, "delta")
+        ax.errorbar(x, m, yerr=s, color=colors[st], marker="o", lw=2, capsize=3, label=f"no {st}")
+    ax.axhline(0, color="k", lw=1, ls="--")
+    ylab = "Δ RMSE (% of baseline)" if relative else "Δ RMSE (deg)"
+    ax.set(xlabel="Target speed (deg/s)", ylabel=ylab, title="B. Ablation cost (ablated − baseline)")
+    ax.legend(frameon=False)
+    ax.grid(alpha=0.3)
+
+    if title:
+        fig.suptitle(title)
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(op.join(save_path, save_name), dpi=300, bbox_inches="tight")
+
+    summary = (subj.groupby(["stream", "speed"])[["rmse", "delta"]]
+               .agg(["mean", "sem"]).reset_index())
+    return fig, axes, summary
+
 #weight for each speed condition for the loss
 def speed_fair_weights(valid, speeds, equal_per_speed=True):
     """valid: (N, 2, T) bool (~train_mask); speeds: (N,). Returns (N, 2, T) float weights."""
@@ -352,8 +459,9 @@ def fit_predict_lr(feat_fn, X_train, y_train_norm, w_train, X_test):
         nf = Ftr.shape[-1] #features count
         Ftr = Ftr.reshape(-1, nf)
         ytr = y_train_norm[:, e, :].reshape(-1)
-        v = w_train[:, e, :].reshape(-1)
-        lr = LinearRegression().fit(Ftr[v], ytr[v], sample_weight=w_train[v])
+        wtr = w_train[:, e, :].reshape(-1).astype(np.float64)   # flat weights for this eye
+        v = wtr > 0                                             # valid samples = nonzero weight
+        lr = LinearRegression().fit(Ftr[v], ytr[v], sample_weight=wtr[v])
         pred[:, e, :] = lr.predict(feat_fn(X_test, e).reshape(-1, nf)).reshape(N, T)
     return pred
 
@@ -369,12 +477,13 @@ def fit_predict_ridge(feat_fn, X_train, y_train_norm, w_train, X_test):
         nf = Ftr.shape[-1] #features count
         Ftr = Ftr.reshape(-1, nf)
         ytr = y_train_norm[:, e, :].reshape(-1)
-        v = w_train[:, e, :].reshape(-1)
-        lr = Ridge(alpha=1.0).fit(Ftr[v], ytr[v], sample_weight=w_train[v])
+        wtr = w_train[:, e, :].reshape(-1).astype(np.float64)   # flat weights for this eye
+        v = wtr > 0        
+        lr = Ridge(alpha=1.0).fit(Ftr[v], ytr[v], sample_weight=wtr[v])
         pred[:, e, :] = lr.predict(feat_fn(X_test, e).reshape(-1, nf)).reshape(N, T)
     return pred
 #===============================================
-#Training and prediction results analysis
+# Prediction results analysis
 #===============================================
 def rmse_by_position_bin(pred_norm, true_deg, speed, valid, xpos_mean, xpos_std,
                          bins=np.arange(-20, 25, 5), min_n=50):
@@ -397,6 +506,8 @@ def rmse_by_position_bin(pred_norm, true_deg, speed, valid, xpos_mean, xpos_std,
                     speed=s, bin=centers[b], n=int(mb.sum()),
                     rmse_deg=np.sqrt(np.mean((pred_deg[mb] - true_deg[mb]) ** 2))))
     return rows
+
+
 
 def get_direction_performance(pred_dir, y_dir):
     pred_labels = np.argmax(pred_dir, axis=1)
@@ -705,92 +816,7 @@ def plot_valid_samples_by_position(df, measure="n_per_trial", speeds=range(5, 21
         os.makedirs(save_path, exist_ok=True)
         plt.savefig(op.join(save_path, filename), dpi=300, bbox_inches="tight")
     plt.show()
-# import os
-# import os.path as op
-# import numpy as np
-# import pandas as pd
-# import matplotlib.pyplot as plt
-# from matplotlib.cm import ScalarMappable
-# from matplotlib.colors import Normalize
 
-
-# def valid_samples_by_position(all_X, all_x_pos, all_x_speed, all_subjects,
-#                               n_samples, limit=30, eye=0,
-#                               bins=np.arange(-20, 25, 5), per_trial=True):
-#     """
-#     Number of valid samples per participant x speed x position bin.
-#     Valid = not a blink and |position| <= limit (same rule as the other analyses).
-#     per_trial=True: count divided by the participant's number of trials at that speed.
-#     Zeros are kept (0 valid samples in a well-defined cell is a real result).
-#     """
-#     T = all_x_pos.shape[-1]
-#     s0 = max(0, int(np.floor(T / 2 - n_samples / 2)))
-#     sl = slice(s0, s0 + n_samples)
-
-#     pos = all_x_pos[:, eye, sl]
-#     blink = all_X[:, 2 + eye, sl] > 0
-#     valid = np.isfinite(pos) & (np.abs(pos) <= limit) & ~blink
-
-#     spd = np.asarray(all_x_speed).reshape(len(pos), -1)[:, 0]
-#     good_speed = np.isfinite(spd) & (spd > 0)
-#     subjects = np.asarray(all_subjects)
-#     centers = (bins[:-1] + bins[1:]) / 2
-
-#     rows = []
-#     for part in np.unique(subjects):
-#         for sp in np.unique(spd[good_speed]):
-#             mp = (subjects == part) & good_speed & (spd == sp)
-#             n_trials = int(mp.sum())
-#             if n_trials == 0:
-#                 continue
-#             p, v = pos[mp], valid[mp]
-#             for b in range(len(bins) - 1):
-#                 inb = v & (p >= bins[b]) & (p < bins[b + 1])
-#                 n = int(inb.sum())
-#                 rows.append(dict(participant=part, speed=sp, bin=centers[b],
-#                                  n_trials=n_trials, n_valid=n,
-#                                  n_per_trial=n / n_trials))
-#     return pd.DataFrame(rows)
-
-
-# def plot_valid_samples_by_position(df, per_trial=True, speeds=range(5, 21),
-#                                    cmap="viridis", show_dots=False,
-#                                    save_path=None,
-#                                    filename="valid_samples_by_position.png"):
-#     col = "n_per_trial" if per_trial else "n_valid"
-#     ylabel = "Valid samples per trial" if per_trial else "Valid samples (total)"
-#     speeds = list(speeds)
-#     norm = Normalize(vmin=min(speeds), vmax=max(speeds))
-#     cm = plt.get_cmap(cmap)
-#     centers = np.sort(df["bin"].unique())
-
-#     fig, ax = plt.subplots(figsize=(9, 5))
-#     for sp in speeds:
-#         ds = df[df["speed"] == sp]
-#         if ds.empty:
-#             continue
-#         st = ds.groupby("bin")[col].agg(["mean", "std", "count"]).reindex(centers)
-#         sem = st["std"] / np.sqrt(st["count"])
-#         c = cm(norm(sp))
-#         ax.plot(st.index, st["mean"], "-o", color=c, linewidth=1.8, markersize=4)
-#         ax.fill_between(st.index, st["mean"] - sem, st["mean"] + sem,
-#                         color=c, alpha=0.15, linewidth=0)
-#         if show_dots:
-#             ax.scatter(ds["bin"], ds[col], s=10, color=c, alpha=0.4)
-
-#     ax.set_xlabel("Eye position bin center (deg)", fontsize=12)
-#     ax.set_ylabel(ylabel, fontsize=12)
-#     ax.grid(alpha=0.3)
-#     ax.set_title("2 s windows: valid samples per position bin "
-#                  "(mean ± SEM across participants)", fontsize=13, fontweight="bold")
-#     plt.tight_layout(rect=[0, 0, 0.9, 1])
-#     cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cm), ax=ax, pad=0.02)
-#     cbar.set_label("Target speed (deg/s)", fontsize=12)
-
-#     if save_path is not None:
-#         os.makedirs(save_path, exist_ok=True)
-#         plt.savefig(op.join(save_path, filename), dpi=300, bbox_inches="tight")
-#     plt.show()
 
 
 #===================================================
