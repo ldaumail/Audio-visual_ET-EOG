@@ -5,7 +5,7 @@ import sys
 
 current_dir = op.dirname(op.abspath(__file__))
 sys.path.append(current_dir)
-import utils.cnn_xpos_helpers_xAI as ch
+import utils.cnn_xpos_helpers as ch
 
 #-------------------------------
 #Prepare all participants data
@@ -36,33 +36,6 @@ all_x_dir = np.concatenate(all_x_dir, axis=0)
 all_x_speed = np.concatenate(all_x_speed, axis=0)
 all_subjects = np.concatenate(all_subjects, axis=0)
 
-#====================================================
-# Check data and conditions
-#====================================================
-
-# save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
-# save_name = op.join('eyelink_traces_noblink.png')
-# ch.plot_traces(all_x_pos, all_x_dir,
-#     all_x_speed, all_subjects, save_path,
-#     save_name,
-#     channel_idx=0,
-#     ylim = [-40, 40],
-#     time=None,
-#     alpha_trials=0.4,
-#     alpha_subject=0.8
-# )
-
-# # Proportion of invalid data (>< 30 deg)
-# fs = 125
-
-# sequence_lengths = {
-#     0.5: int(0.5 * fs),
-#     1.0: int(1.0 * fs),
-#     1.5: int(1.5 * fs),
-#     2.0: int(2.0 * fs),
-# }
-# ch.plot_invalid_values_subj(all_x_pos, all_x_speed, all_subjects, sequence_lengths,
-#                     save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
 
 #====================================================
 # Train, and then test the model after each iteration
@@ -109,101 +82,86 @@ def evaluate(pred, true_norm, true_deg, speed, test_mask, xpos_mean, xpos_std):
     return overall, per_speed, summ, bins
 
 # ---------- setup ----------
-participants = sorted(participants)              # fixed order
+participants = sorted(participants)
 MODELS = ["cnn", *FEATURES.keys()]
-n_subj, n_cvit, n_speeds = len(participants), 5, 16
-
-summary_rows, bin_rmse_rows = [], []
-perf_overall = {}          # perf_overall[duration][model] -> (n_subj, n_cvit)
-perf_speed = {}            # perf_speed[duration][model]   -> (n_subj, n_speeds, n_cvit)
-preds = {}                 # preds[duration][model] -> list of unmasked predictions
-training_loss = {}
-
-
+n_subj, n_cvit = len(participants), 5
 n_samples = int(2.0 * fs)
-perf_overall = {m: np.full((n_subj, n_cvit), np.nan) for m in MODELS}
-perf_speed  = {m: np.full((n_subj, n_speeds, n_cvit), np.nan) for m in MODELS}
-preds       = {m: [] for m in MODELS}
-true_list, speed_list, mask_list = [], [], []
-training_loss = np.zeros((n_subj, n_cvit))
-attr_store = {0: {}, 1: {}}          # attr_store[eye][participant]
 
-for it in range(n_cvit):
-    for t, test_participant in enumerate(participants):
-        print(f"Testing on {test_participant} (it {it})")
-        train_idx = all_subjects != test_participant
-        test_idx  = all_subjects == test_participant
+offsets_ms = [0, 120, 180, 250, 500]
+offsets = sorted({int(round(ms * fs / 1000)) for ms in offsets_ms})   # in samples
+max_off = max(offsets)
+L = n_samples - max_off                                               # common window length
+print("offsets (samples):", offsets, "= ms:", [o / fs * 1000 for o in offsets])
 
-        X_train, x_pos_train = ch.crop_sequences(all_X[train_idx], all_x_pos[train_idx], n_samples) #crop to duration desired
-        X_test,  x_pos_test  = ch.crop_sequences(all_X[test_idx],  all_x_pos[test_idx],  n_samples)
-        x_speed_train, x_speed_test = all_x_speed[train_idx], all_x_speed[test_idx]
-        X_train, X_test = X_train.copy(), X_test.copy()      # crop returns views
+offset_rows = []     # one row per offset x model x iteration x participant x speed
+offset_bin_rows = []
 
-        # masks (blinks or |pos| > 30 deg), shape (N, 2, T)
-        train_mask = (X_train[:, 2:4, :] > 0) | (np.abs(x_pos_train) > 30)
-        test_mask  = (X_test[:, 2:4, :] > 0)  | (np.abs(x_pos_test)  > 30)
+for off in offsets:
+    print(f"\n===== offset {off} samples ({off / fs * 1000:.0f} ms) =====")
+    for it in range(n_cvit):
+        for t, test_participant in enumerate(participants):
+            train_idx = all_subjects != test_participant
+            test_idx  = all_subjects == test_participant
 
-        # normalization stats from valid training samples only
-        eog_mean = X_train[:, :2, :][~train_mask].mean()
-        eog_std  = X_train[:, :2, :][~train_mask].std()
-        xpos_mean = x_pos_train[~train_mask].mean()
-        xpos_std  = x_pos_train[~train_mask].std()
+            Xtr_c, ptr_c = ch.crop_sequences(all_X[train_idx], all_x_pos[train_idx], n_samples)
+            Xte_c, pte_c = ch.crop_sequences(all_X[test_idx],  all_x_pos[test_idx],  n_samples)
+            x_speed_train, x_speed_test = all_x_speed[train_idx], all_x_speed[test_idx]
 
-        X_train[:, :2, :] = (X_train[:, :2, :] - eog_mean) / (eog_std + 1e-8)
-        X_test[:,  :2, :] = (X_test[:,  :2, :] - eog_mean) / (eog_std + 1e-8)
-        y_train_norm = (x_pos_train - xpos_mean) / (xpos_std + 1e-8)
-        y_test_norm  = (x_pos_test  - xpos_mean) / (xpos_std + 1e-8)
+            def align(Xc, pc, n):
+                X_in  = Xc[:, :, :L].copy()                      # EOG + codes at time i
+                pos_t = pc[:, :, n:n + L].copy()                 # Eyelink position at time i + n
+                bad = ((Xc[:, 2:4, :L] > 0) | (Xc[:, 2:4, n:n + L] > 0) #EOG blinks + Target (Eye position) blinks
+                       | (np.abs(pos_t) > 30))
+                return X_in, pos_t, bad
 
-        # ---------- predictions from every model ----------
-        train_ds = ch.EOGDataset(X_train, y_train_norm, x_pos_train, x_speed_train)
-        test_ds  = ch.EOGDataset(X_test,  y_test_norm,  x_pos_test,  x_speed_test)
-        model, history = ch.train_model(train_ds)
-        pred_cnn, _, _ = ch.get_network_output(model, test_ds)
-        training_loss[t, it] = history["train_loss"][-1]
+            X_train, x_pos_train, train_mask = align(Xtr_c, ptr_c, off)
+            X_test,  x_pos_test,  test_mask  = align(Xte_c, pte_c, off)
 
-        pred_by_model = {"cnn": pred_cnn}
-        for name, fn in FEATURES.items():
-            if name in ("lr_gated", "lr_eog"):
-                pred_by_model[name] = ch.fit_predict_lr(fn, X_train, y_train_norm, ~train_mask, X_test)
-            elif name in ("lr_lagged"):
-                pred_by_model[name] = ch.fit_predict_ridge(fn, X_train, y_train_norm, ~train_mask, X_test)
+            # normalization from valid training samples only
+            eog_mean = X_train[:, :2, :][~train_mask].mean()
+            eog_std  = X_train[:, :2, :][~train_mask].std()
+            xpos_mean = x_pos_train[~train_mask].mean()
+            xpos_std  = x_pos_train[~train_mask].std()
 
-        # ---------- evaluation (same data, same mask, same metrics for all) ----------
-        for name, pred in pred_by_model.items():
-            overall, per_sp, summ, bins = evaluate(
-                pred, y_test_norm, x_pos_test, x_speed_test, test_mask, xpos_mean, xpos_std)
-            perf_overall[name][t, it] = overall
-            perf_speed[name][t, :, it] = per_sp
-            for speed, metrics in summ.items():
-                summary_rows.append(dict( model=name, iteration=it,
-                                            participant=test_participant, speed=speed,
-                                            xpos_std=xpos_std, **metrics))
-            for r in bins:
-                bin_rmse_rows.append(dict( model=name, iteration=it,
-                                            participant=test_participant, **r))
-            preds[name].append(pred.copy())
+            X_train[:, :2, :] = (X_train[:, :2, :] - eog_mean) / (eog_std + 1e-8)
+            X_test[:,  :2, :] = (X_test[:,  :2, :] - eog_mean) / (eog_std + 1e-8)
+            y_train_norm = (x_pos_train - xpos_mean) / (xpos_std + 1e-8)
+            y_test_norm  = (x_pos_test  - xpos_mean) / (xpos_std + 1e-8)
 
-        # XAI (first repetition only, to save compute)
-        if it == 0:
-            T_ = X_test.shape[-1]
-            t0 = T_ // 2
-            for eye in (0, 1):
-                attr, delta, total = ch.attribute_fold(model, X_test, eye=eye, t0=t0)
-                attr_store[eye][test_participant] = dict(
-                    attr=attr, delta=delta, total=total, t0=t0,
-                    speed=x_speed_test.copy(),
-                    # only trials whose centre samples are valid (no blink, |pos| <= 30)
-                    center_valid=~test_mask[:, eye, t0 - 2:t0 + 3].any(axis=1))
+            # train_model builds its loss mask from input blinks and |x_pos| > 30.
+            # Flag every invalid target sample through x_pos (value only used for the mask);
+            # y_train_norm stays finite so gradients are not affected.
+            x_pos_train_for_mask = np.where(train_mask, 999.0, x_pos_train)
 
-        true_list.append(y_test_norm); speed_list.append(x_speed_test); mask_list.append(test_mask)
+            train_ds = ch.EOGDataset(X_train, y_train_norm, x_pos_train_for_mask, x_speed_train)
+            test_ds  = ch.EOGDataset(X_test,  y_test_norm,  x_pos_test,           x_speed_test)
+            model, history = ch.train_model(train_ds)
+            pred_cnn, _, _ = ch.get_network_output(model, test_ds)
 
-preds["true_pos"]   = np.concatenate(true_list)
-preds["true_speed"] = np.concatenate(speed_list)
-preds["test_mask"]  = np.concatenate(mask_list)
+            pred_by_model = {"cnn": pred_cnn}
+            for name, fn in FEATURES.items():
+                if name in ("lr_gated", "lr_eog"):
+                    pred_by_model[name] = ch.fit_predict_lr(fn, X_train, y_train_norm, ~train_mask, X_test)
+                elif name == "lr_lagged":
+                    pred_by_model[name] = ch.fit_predict_ridge(fn, X_train, y_train_norm, ~train_mask, X_test)
 
-summary_df = pd.DataFrame(summary_rows)
-bin_rmse_df = pd.DataFrame(bin_rmse_rows)
+            for name, pred in pred_by_model.items():
+                overall, per_sp, summ, bins = evaluate(
+                    pred, y_test_norm, x_pos_test, x_speed_test, test_mask, xpos_mean, xpos_std)
+                offset_rows.append(dict(offset_samples=off, offset_ms=off / fs * 1000,
+                                        model=name, iteration=it, participant=test_participant,
+                                        speed=np.nan, rmse_deg=overall * xpos_std))
+                for speed, metrics in summ.items():
+                    offset_rows.append(dict(offset_samples=off, offset_ms=off / fs * 1000,
+                                            model=name, iteration=it, participant=test_participant,
+                                            speed=speed, rmse_deg=metrics["rmse_deg"]))
+                for r in bins:
+                    offset_bin_rows.append(
+                        dict(offset_samples=off, offset_ms=off / fs * 1000,
+                            model=name, iteration=it, participant=test_participant, **r,))
 
+offset_df = pd.DataFrame(offset_rows)
+offset_bin_df = pd.DataFrame(offset_bin_rows)
 
 
 # all_true_pos = np.concatenate(all_true_pos)
@@ -214,52 +172,228 @@ bin_rmse_df = pd.DataFrame(bin_rmse_rows)
 #===================================================================================================================================
 # Figures
 #===================================================================================================================================
-# ==================
-# Plot RMSE per speed across cross-validations
-# ================== 
-
 import matplotlib.pyplot as plt
+import os
+
+def plot_offset_rmse(offset_df, speed=None, save_path=None, filename="rmse_by_offset.png"):
+    d = offset_df[offset_df["speed"].isna()] if speed is None else offset_df[offset_df["speed"] == speed]
+    part = d.groupby(["model", "offset_ms", "participant"], as_index=False)["rmse_deg"].mean()
+    fig, ax = plt.subplots(figsize=(7, 5))
+    for m, g in part.groupby("model"):
+        st = g.groupby("offset_ms")["rmse_deg"].agg(["mean", "std", "count"])
+        ax.errorbar(st.index, st["mean"], yerr=st["std"] / np.sqrt(st["count"]),
+                    fmt="-o", capsize=3, label=m)
+    ax.set_xlabel("Target offset (ms): position at t + offset predicted from EOG up to t")
+    ax.set_ylabel("RMSE (deg)")
+    ax.grid(alpha=0.3); ax.legend(frameon=False)
+    plt.tight_layout()
+    if save_path:
+        os.makedirs(save_path, exist_ok=True)
+        plt.savefig(op.join(save_path, filename), dpi=300, bbox_inches="tight")
+    plt.show()
+
+save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
+plot_offset_rmse(offset_df, save_path=save_path)
+
+## Binned
+
+# def rmse_by_offset_position_bin(
+#     pred_norm,
+#     true_deg,
+#     speed,
+#     valid,
+#     xpos_mean,
+#     xpos_std,
+#     offset_ms=0.0,
+#     bins=np.arange(-20, 25, 5),
+#     min_n=50,
+# ):
+#   """
+#     Compute RMSE in degrees per speed x 5-deg position bin for a single target offset.
+#     pred_norm : (N, 2, T) normalized predictions
+#     true_deg  : (N, 2, T) raw eye position in degrees (aligned to target offset)
+#     speed     : (N,) target speed per trial
+#     valid     : (N, 2, T) True = usable sample (~test_mask)
+#     """
+#   pred_deg = pred_norm * xpos_std + xpos_mean
+#   centers = (bins[:-1] + bins[1:]) / 2
+#   rows = []
+#   for s in np.unique(speed):
+#     m = (speed[:, None, None] == s) & valid
+#     for b in range(len(bins) - 1):
+#       mb = m & (true_deg >= bins[b]) & (true_deg < bins[b + 1])
+#       n_valid = int(mb.sum())
+#       if n_valid >= min_n:
+#         rmse = float(np.sqrt(np.mean((pred_deg[mb] - true_deg[mb]) ** 2)))
+#         rows.append(
+#             dict(
+#                 offset_ms=offset_ms,
+#                 speed=s,
+#                 bin=centers[b],
+#                 n=n_valid,
+#                 rmse_deg=rmse,
+#             )
+#         )
+#   return rows
+import os
 import os.path as op
-
-# save_path = op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
-# n_participants = 6
-# colors = plt.cm.tab10(np.linspace(0, 1, n_participants))
-# participant_colors = {i: colors[i] for i in range(n_participants)}
-# ch.plot_speed_rmse_duration_comparison(results, participant_colors,
-#                                    save_path=save_path,
-#                                    filename="speed_specific_prediction_rmse_by_duration.png")
-
-# ==================
-# Plot binned RMSE per speed across cross-validations/participants
-# ================== 
+import matplotlib.pyplot as plt
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
+import numpy as np
 import pandas as pd
-# one figure per metric
-mod = 'lr_gated'#'lr_eog' #'lr_gated'#'cnn'
-df = summary_df[summary_df["model"] == mod]
-for m in ["rmse_deg", "r2", "target_sd", "slope", "r"]:
-    ch.plot_summary_metric(df, m, mod, unit="participant",
-                        save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
-
-import pandas as pd
-# one figure per metric
-df = bin_rmse_df[bin_rmse_df["model"] == mod]
-ch.plot_bin_rmse(df, mod, unit="participant",
-                    save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
 
 
-import pandas as pd
-# one figure per model
+def _pool_within_unit(df, group_cols, metric="rmse_deg"):
+  """
+    Collapse rows within each (model, offset_ms, bin, unit) group.
+    Uses sample-weighted MSE when 'n' is available; otherwise simple mean.
+    """
+  if "n" in df.columns and df["n"].notna().all():
+    w = df["n"].to_numpy(dtype=float)
+    mse = (df[metric].to_numpy(dtype=float)) ** 2
+    tmp = df[group_cols].copy()
+    tmp["_w_mse"] = w * mse
+    tmp["_w"] = w
+    agg = tmp.groupby(group_cols, as_index=False)[["_w_mse", "_w"]].sum()
+    agg[metric] = np.sqrt(agg["_w_mse"] / agg["_w"].replace(0, np.nan))
+    return agg[group_cols + [metric]]
 
-ch.plot_bin_rmse_mods(bin_rmse_df, unit="participant",
-                    save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
+  return df.groupby(group_cols, as_index=False)[metric].mean()
 
 
-ch.plot_bin_rmse_diff(bin_rmse_df, model_a="cnn", model_b="lr_gated", metric="rmse_deg", duration=2.0,
-    speeds=range(5, 21), unit="participant", cmap="viridis", min_units=3, show_dots=False,
-    save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'),
+def plot_offset_bin_rmse(
+    offset_bin_df,
+    models=None,
+    offsets=None,
+    speed=None,
+    unit="participant",
+    cmap="viridis",
+    min_units=3,
+    show_dots=False,
+    save_path=None,
     filename=None,
     ylim=None,
-)
+):
+  """
+    Plot one subplot per model: x = 5-deg position bin center (deg), one line per offset_ms.
+    Line = mean across units, shaded band = SEM across units.
+
+    models : None (all models in filtered data) or sequence of model names in subplot order.
+    speed  : None (pool across all speeds in offset_bin_df), scalar speed, or iterable of speeds.
+    unit   : "participant" or "iteration".
+    """
+  metric = "rmse_deg"
+
+  if speed is None:
+    d = offset_bin_df.copy()
+    speed_tag = "all speeds"
+  elif np.ndim(speed) == 0:
+    d = offset_bin_df[offset_bin_df["speed"] == speed].copy()
+    speed_tag = f"speed = {speed:g} deg/s"
+  else:
+    speed_list = list(speed)
+    d = offset_bin_df[offset_bin_df["speed"].isin(speed_list)].copy()
+    speed_tag = f"speeds = {speed_list}"
+
+  if d.empty:
+    raise ValueError("No rows matched the requested speed filter in offset_bin_df.")
+
+  if models is None:
+    model_list = sorted(d["model"].dropna().unique())
+  else:
+    model_list = list(models)
+
+  if not model_list:
+    raise ValueError("No models to plot.")
+
+  d = d[d["model"].isin(model_list)]
+
+  if offsets is None:
+    offset_list = sorted(d["offset_ms"].dropna().unique())
+  else:
+    offset_list = list(offsets)
+
+  if not offset_list:
+    raise ValueError("No target offsets found in filtered data.")
+
+  d = d[d["offset_ms"].isin(offset_list)]
+  norm = Normalize(vmin=min(offset_list), vmax=max(offset_list))
+  cm = plt.get_cmap(cmap)
+
+  # Collapse across speeds and/or iterations within each (model, offset_ms, bin, unit)
+  group_cols = ["model", "offset_ms", "bin", unit]
+  df = _pool_within_unit(d, group_cols=group_cols, metric=metric)
+
+  fig, axes = plt.subplots(
+      len(model_list),
+      1,
+      sharex=True,
+      sharey=True,
+      squeeze=False,
+      figsize=(10, 3.8 * len(model_list)),
+  )
+  axes = axes.flatten()
+
+  for ax, mod in zip(axes, model_list):
+    dm = df[df["model"] == mod]
+    for off in offset_list:
+      do = dm[dm["offset_ms"] == off]
+      stats = do.groupby("bin")[metric].agg(["mean", "std", "count"])
+      stats = stats[stats["count"] >= min_units]
+      if stats.empty:
+        continue
+
+      sem = stats["std"] / np.sqrt(stats["count"])
+      c = cm(norm(off))
+      ax.plot(
+          stats.index,
+          stats["mean"],
+          "-o",
+          color=c,
+          linewidth=1.8,
+          markersize=4,
+          label=f"{off:g} ms",
+      )
+      ax.fill_between(
+          stats.index,
+          stats["mean"] - sem,
+          stats["mean"] + sem,
+          color=c,
+          alpha=0.15,
+          linewidth=0,
+      )
+      if show_dots:
+        ax.scatter(do["bin"], do[metric], s=10, color=c, alpha=0.4)
+
+    ax.set_title(f"Model = {mod}", fontsize=15, fontweight="bold")
+    ax.set_ylabel("RMSE (deg)", fontsize=13)
+    ax.grid(alpha=0.3)
+    if ylim is not None:
+      ax.set_ylim(ylim)
+
+  axes[-1].set_xlabel("Eye position bin center (5° bins, deg)", fontsize=13)
+  fig.suptitle(
+      f"5° Binned RMSE by target offset ({speed_tag}, mean ± SEM, units ="
+      f" {unit}s)",
+      fontsize=16,
+      fontweight="bold",
+  )
+  plt.tight_layout(rect=[0, 0, 0.92, 0.96])
+  cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cm), ax=axes, pad=0.02)
+  cbar.set_label("Target offset (ms)", fontsize=13)
+
+  if save_path is not None:
+    os.makedirs(save_path, exist_ok=True)
+    safe_tag = speed_tag.replace(" ", "_").replace("=", "").replace("/", "")
+    out_file = filename or f"bin_rmse_offset_all_models_{unit}_{safe_tag}.png"
+    plt.savefig(op.join(save_path, out_file), dpi=300, bbox_inches="tight")
+  plt.show()
+
+save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
+plot_offset_bin_rmse(offset_bin_df, save_path=save_path)
+
+plot_offset_bin_rmse(offset_bin_df, models = ["cnn"], offsets=None, speed= 20, filename = 'bin_rmse_offset_cnn_fast',save_path=save_path)
 #=====================================================
 #Saccades, smooth pursuit, velocity gain
 #=====================================================
@@ -277,182 +411,3 @@ for part in np.unique(all_subjects):
     m = inb[all_subjects == part]
     print(part, "samples:", m.sum(), "trials:", m.any(axis=1).sum())
 
-#---------------------
-# Plot Attributions
-#---------------------
-import os, os.path as op
-import pandas as pd
-import matplotlib.pyplot as plt
-from matplotlib.cm import ScalarMappable
-from matplotlib.colors import Normalize
-
-def summarize_attr(store, half_window=14):
-    offs = np.arange(-half_window, half_window + 1)
-    code_ch = {"blink": [2, 3], "saccade": [4, 5], "pursuit": [6, 7]}
-    prof_rows, share_rows, delta_rows = [], [], []
-    for part, d in store.items():
-        t0 = d["t0"]
-        A = np.abs(d["attr"])[:, :, t0 - half_window:t0 + half_window + 1]   # (B,8,2h+1)
-        spd = np.asarray(d["speed"]).reshape(len(A), -1)[:, 0]
-        ok = d["center_valid"]
-        delta_rows.append(dict(participant=part,
-                               abs_delta=np.abs(d["delta"]).mean(),
-                               rel_delta=np.abs(d["delta"]).mean() / (np.abs(d["total"]).mean() + 1e-12)))
-        for sp in np.unique(spd):
-            m = (spd == sp) & ok
-            if not m.any():
-                continue
-            prof = A[m].sum(axis=1).mean(axis=0)           # all channels, mean over trials
-            for o, v in zip(offs, prof):
-                prof_rows.append(dict(participant=part, speed=sp, offset=o, attr=v))
-            tot = {s: A[m][:, ch, :].sum() for s, ch in code_ch.items()}
-            z = sum(tot.values()) + 1e-12
-            for s, v in tot.items():
-                share_rows.append(dict(participant=part, speed=sp, stream=s, share=v / z))
-    return pd.DataFrame(prof_rows), pd.DataFrame(share_rows), pd.DataFrame(delta_rows)
-
-
-def plot_attributions(store, speeds=range(5, 21), half_window=14, fs=125,
-                      cmap="viridis", save_path=None, filename="attributions.png"):
-    prof_df, share_df, delta_df = summarize_attr(store, half_window)
-    print(delta_df.round(4).to_string(index=False))
-    print("Mean relative delta:", delta_df["rel_delta"].mean().round(4))
-
-    speeds = list(speeds)
-    norm = Normalize(min(speeds), max(speeds)); cm = plt.get_cmap(cmap)
-    fig, axes = plt.subplots(2, 1, figsize=(9, 10))
-
-    # top: temporal profile of |attribution| around the explained output sample
-    ax = axes[0]
-    for sp in speeds:
-        d = prof_df[prof_df["speed"] == sp]
-        if d.empty:
-            continue
-        st = d.groupby("offset")["attr"].agg(["mean", "std", "count"])
-        sem = st["std"] / np.sqrt(st["count"])
-        t_ms = st.index.values / fs * 1000
-        c = cm(norm(sp))
-        ax.plot(t_ms, st["mean"], "-", color=c, linewidth=1.8)
-        ax.fill_between(t_ms, st["mean"] - sem, st["mean"] + sem, color=c, alpha=0.15, linewidth=0)
-    ax.axvline(0, color="gray", linestyle="--", linewidth=1)
-    ax.set_xlabel("Input time relative to explained output (ms)")
-    ax.set_ylabel("|attribution| (sum over channels)")
-    ax.set_title("Which inputs drive the prediction (mean ± SEM across participants)")
-    ax.grid(alpha=0.3)
-    fig.colorbar(ScalarMappable(norm=norm, cmap=cm), ax=ax, pad=0.02).set_label("Target speed (deg/s)")
-
-    # bottom: share of attribution on blink / saccade / pursuit streams, by speed
-    ax = axes[1]
-    colors = {"blink": "tab:gray", "saccade": "tab:red", "pursuit": "tab:blue"}
-    for s in ["blink", "saccade", "pursuit"]:
-        st = share_df[share_df["stream"] == s].groupby("speed")["share"].agg(["mean", "std", "count"])
-        sem = st["std"] / np.sqrt(st["count"])
-        ax.errorbar(st.index, st["mean"], yerr=sem, fmt="-o", color=colors[s],
-                    capsize=3, linewidth=1.8, label=s)
-    ax.set_xlabel("Target speed (deg/s)"); ax.set_ylabel("Share of stream attribution")
-    ax.set_title("Reliance on each event stream"); ax.grid(alpha=0.3); ax.legend(frameon=False)
-
-    plt.tight_layout()
-    if save_path:
-        os.makedirs(save_path, exist_ok=True)
-        plt.savefig(op.join(save_path, filename), dpi=300, bbox_inches="tight")
-    plt.show()
-
-# after the loops
-save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
-plot_attributions(attr_store[0], save_path=save_path, filename="attr_eye0.png")
-
-
-
-import os, os.path as op
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-
-
-def delta_table(store):
-    """One row per trial: participant, speed, delta, total (= f(x) - f(baseline)), attr_sum."""
-    rows = []
-    for part, d in store.items():
-        spd = np.asarray(d["speed"]).reshape(len(d["delta"]), -1)[:, 0]
-        attr_sum = d["attr"].sum(axis=(1, 2))
-        for i in range(len(d["delta"])):
-            rows.append(dict(participant=part, speed=spd[i],
-                             delta=d["delta"][i], total=d["total"][i],
-                             attr_sum=attr_sum[i]))
-    return pd.DataFrame(rows)
-
-
-def plot_delta(store, thresh=0.05, save_path=None, filename="ig_delta_check.png"):
-    """
-    store : attr_store[eye] (dict participant -> dict with attr, delta, total, speed).
-    Panels:
-      1. relative delta per participant: mean|delta| / mean|total|  (dashed = thresh)
-      2. completeness check: sum(attr) vs f(x)-f(baseline), identity line = perfect
-      3. relative delta by target speed (mean ± SEM across participants)
-    """
-    df = delta_table(store)
-    df["abs_delta"] = df["delta"].abs()
-    df["abs_total"] = df["total"].abs()
-
-    # per participant (ratio of means is stable when some totals are near 0)
-    pp = df.groupby("participant").agg(abs_delta=("abs_delta", "mean"),
-                                       abs_total=("abs_total", "mean")).reset_index()
-    pp["rel"] = pp["abs_delta"] / (pp["abs_total"] + 1e-12)
-
-    # per participant x speed
-    ps = df.groupby(["participant", "speed"]).agg(abs_delta=("abs_delta", "mean"),
-                                                  abs_total=("abs_total", "mean")).reset_index()
-    ps["rel"] = ps["abs_delta"] / (ps["abs_total"] + 1e-12)
-
-    fig, axes = plt.subplots(1, 3, figsize=(17, 4.8))
-
-    # 1. relative delta per participant
-    ax = axes[0]
-    ax.bar(pp["participant"], pp["rel"], color="lightgray", edgecolor="black")
-    ax.axhline(thresh, color="red", linestyle="--", linewidth=1.2, label=f"{thresh:.0%}")
-    ax.set_ylabel("mean|delta| / mean|f(x) - f(baseline)|")
-    ax.set_title("Relative convergence error", fontweight="bold")
-    ax.tick_params(axis="x", rotation=45)
-    ax.legend(frameon=False)
-    ax.grid(axis="y", alpha=0.3)
-
-    # 2. completeness scatter
-    ax = axes[1]
-    for part, g in df.groupby("participant"):
-        ax.scatter(g["total"], g["attr_sum"], s=8, alpha=0.4, label=part)
-    lim = [min(df["total"].min(), df["attr_sum"].min()),
-           max(df["total"].max(), df["attr_sum"].max())]
-    ax.plot(lim, lim, "k--", linewidth=1)
-    ax.set_xlabel("f(x) - f(baseline)")
-    ax.set_ylabel("sum of attributions")
-    ax.set_title("Completeness (points on the line = exact)", fontweight="bold")
-    ax.legend(frameon=False, fontsize=8, markerscale=2)
-    ax.grid(alpha=0.3)
-
-    # 3. by speed
-    ax = axes[2]
-    st = ps.groupby("speed")["rel"].agg(["mean", "std", "count"])
-    sem = st["std"] / np.sqrt(st["count"])
-    ax.errorbar(st.index, st["mean"], yerr=sem, fmt="-o", color="tab:blue",
-                capsize=3, linewidth=1.8)
-    ax.axhline(thresh, color="red", linestyle="--", linewidth=1.2)
-    ax.set_xlabel("Target speed (deg/s)")
-    ax.set_ylabel("Relative delta")
-    ax.set_title("Relative error by speed (mean ± SEM)", fontweight="bold")
-    ax.grid(alpha=0.3)
-
-    plt.tight_layout()
-    if save_path:
-        os.makedirs(save_path, exist_ok=True)
-        plt.savefig(op.join(save_path, filename), dpi=300, bbox_inches="tight")
-    plt.show()
-
-    print(pp.round(4).to_string(index=False))
-    print(f"Overall relative delta: {pp['abs_delta'].mean() / pp['abs_total'].mean():.4f}")
-    return df
-
-
-# usage, after the loops
-delta_df = plot_delta(attr_store[0], save_path=save_path,
-                      filename="ig_delta_eye0.png")
