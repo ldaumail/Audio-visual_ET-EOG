@@ -213,10 +213,10 @@ class EOGNet(nn.Module):
         super().__init__()
 
         self.conv1 = nn.Conv1d(n_channels, 16, kernel_size=9, padding=4)
-        self.conv2 = nn.Conv1d(16, 32, kernel_size=17, padding=8) #kernel_size=17, padding=8
+        # self.conv2 = nn.Conv1d(16, 32, kernel_size=17, padding=8) #kernel_size=17, padding=8
 
         # 🔥 correct head
-        self.head = nn.Conv1d(in_channels=32, out_channels=2, kernel_size=1)
+        self.head = nn.Conv1d(in_channels=16, out_channels=2, kernel_size=1)
 
     def forward(self, x):
         # x: (B, channels, T)
@@ -235,7 +235,7 @@ class EOGNet(nn.Module):
         
         # CNN
         x = F.relu(self.conv1(x))   # (B, 16, T) x shape: B = 32, 16, T = 250
-        x = F.relu(self.conv2(x))   # (B, 32, T) x shape: B = 32, 32, T = 250 
+        # x = F.relu(self.conv2(x))   # (B, 32, T) x shape: B = 32, 32, T = 250 
 
         # 🔥 NO flatten
         x = self.head(x)            # (B, 2, T)
@@ -506,6 +506,95 @@ def rmse_by_position_bin(pred_norm, true_deg, speed, valid, xpos_mean, xpos_std,
                     speed=s, bin=centers[b], n=int(mb.sum()),
                     rmse_deg=np.sqrt(np.mean((pred_deg[mb] - true_deg[mb]) ** 2))))
     return rows
+
+def me_by_position_bin(pred_norm, true_deg, speed, dir, valid, xpos_mean, xpos_std,
+                         bins=np.arange(-20, 25, 5), min_n=50):
+    """
+    pred_norm : (N, 2, T) normalized predictions
+    true_deg  : (N, 2, T) raw Eyelink position in degrees (x_pos_test, cropped)
+    speed     : (N,) target speed per trial
+    valid     : (N, 2, T) True = usable sample (~test_mask)
+    Returns rows with ME in degrees per speed x position bin.
+    """
+    pred_deg = pred_norm * xpos_std + xpos_mean      # absolute degrees
+    centers = (bins[:-1] + bins[1:]) / 2
+    rows = []
+    for d in np.unique(dir):
+        for s in np.unique(speed):
+            m = (dir[:, None, None] == d) & (speed[:, None, None] == s) & valid
+            for b in range(len(bins) - 1):
+                mb = m & (true_deg >= bins[b]) & (true_deg < bins[b + 1])
+                if mb.sum() >= min_n:
+                    rows.append(dict(
+                        speed=s, dir= d, bin=centers[b], n=int(mb.sum()),
+                        me_deg=np.mean((pred_deg[mb] - true_deg[mb]))))
+    return rows
+
+
+import os
+import os.path as op
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
+
+
+def pred_by_position_bin(
+    pred_norm,
+    true_deg,
+    speed,
+    direction,
+    valid,
+    xpos_mean,
+    xpos_std,
+    bins=np.arange(-20, 25, 5),
+    min_n=50,
+):
+  """
+    Compute mean predicted eye position (deg) per direction x speed x 5-deg true position bin.
+    pred_norm : (N, 2, T) normalized predictions
+    true_deg  : (N, 2, T) raw eye position in degrees (x_pos_test)
+    speed     : (N,) target speed per trial
+    direction : (N,) or (N, 2, T) direction per trial/sample
+    valid     : (N, 2, T) boolean mask where True = usable sample (~test_mask)
+    """
+  pred_deg = pred_norm * xpos_std + xpos_mean
+  centers = (bins[:-1] + bins[1:]) / 2
+
+  spd_arr = np.asarray(speed)
+  if spd_arr.ndim == 1:
+    spd_3d = np.broadcast_to(spd_arr[:, None, None], pred_deg.shape)
+  else:
+    spd_3d = np.broadcast_to(spd_arr, pred_deg.shape)
+
+  dir_arr = np.asarray(direction)
+  if dir_arr.ndim == 1:
+    dir_3d = np.broadcast_to(dir_arr[:, None, None], pred_deg.shape)
+  else:
+    dir_3d = np.broadcast_to(dir_arr, pred_deg.shape)
+
+  rows = []
+  for dr in np.unique(dir_3d[valid]):
+    for s in np.unique(spd_3d[valid]):
+      m = valid & (dir_3d == dr) & (spd_3d == s)
+      if not np.any(m):
+        continue
+      for b in range(len(bins) - 1):
+        mb = m & (true_deg >= bins[b]) & (true_deg < bins[b + 1])
+        n_valid = int(mb.sum())
+        if n_valid >= min_n:
+          rows.append(
+              dict(
+                  dir=dr,
+                  speed=s,
+                  bin=float(centers[b]),
+                  n=n_valid,
+                  pred_deg=float(np.mean(pred_deg[mb])),
+                  true_bin_mean_deg=float(np.mean(true_deg[mb])),
+              )
+          )
+  return rows
 
 
 
@@ -1468,6 +1557,124 @@ def plot_bin_rmse_diff(
     out_name = filename or f"bin_rmse_diff_{model_a}_minus_{model_b}_{unit}.png"
     plt.savefig(op.join(save_path, out_name), dpi=300, bbox_inches="tight")
   plt.show()
+
+#=======================
+#Plot predicted gaze position
+#=======================
+def plot_bin_pred_pos(
+    pred_bin_df,
+    model="cnn",
+    speeds=range(5, 21),
+    unit="participant",
+    cmap="viridis",
+    min_units=3,
+    show_dots=False,
+    show_identity=True,
+    dir_labels=None,
+    sharey=True,
+    ylim=None,
+    save_path=None,
+    filename=None,
+):
+  """
+    One subplot per direction. x = true position bin center (deg), one line per speed.
+    y = predicted eye position (deg). Line = mean across units, shaded band = SEM.
+    """
+  dir_labels = dir_labels or {0: "Leftward", 1: "Rightward"}
+  speeds = list(speeds)
+  norm = Normalize(vmin=min(speeds), vmax=max(speeds))
+  cm = plt.get_cmap(cmap)
+
+  d0 = pred_bin_df[
+      (pred_bin_df["model"] == model) & (pred_bin_df["speed"].isin(speeds))
+  ]
+  df = d0.groupby(["dir", "speed", "bin", unit], as_index=False)[
+      "pred_deg"
+  ].mean()
+
+  dirs = sorted(df["dir"].dropna().unique())
+  fig, axes = plt.subplots(
+      1,
+      len(dirs),
+      sharex=True,
+      sharey=sharey,
+      squeeze=False,
+      figsize=(7 * len(dirs), 5),
+  )
+  axes = axes.flatten()
+
+  for ax, dr in zip(axes, dirs):
+    dd = df[df["dir"] == dr]
+    for sp in speeds:
+      ds = dd[dd["speed"] == sp]
+      if ds.empty:
+        continue
+      st = ds.groupby("bin")["pred_deg"].agg(["mean", "std", "count"])
+      st = st[st["count"] >= min_units]
+      if st.empty:
+        continue
+      sem = st["std"] / np.sqrt(st["count"])
+      c = cm(norm(sp))
+      ax.plot(
+          st.index,
+          st["mean"],
+          "-o",
+          color=c,
+          linewidth=1.8,
+          markersize=4,
+          label=f"{sp:g} deg/s",
+      )
+      ax.fill_between(
+          st.index,
+          st["mean"] - sem,
+          st["mean"] + sem,
+          color=c,
+          alpha=0.15,
+          linewidth=0,
+      )
+      if show_dots:
+        ax.scatter(ds["bin"], ds["pred_deg"], s=10, color=c, alpha=0.4)
+
+    if show_identity:
+      bin_vals = np.sort(df["bin"].dropna().unique())
+      if len(bin_vals) > 0:
+        ax.plot(
+            bin_vals,
+            bin_vals,
+            "--",
+            color="gray",
+            linewidth=1.1,
+            label="y = x (ref)",
+        )
+
+    ax.set_title(
+        dir_labels.get(dr, f"dir {dr}"), fontsize=15, fontweight="bold"
+    )
+    ax.set_xlabel("True eye position bin center (deg)", fontsize=12)
+    ax.grid(alpha=0.3)
+    if ylim is not None:
+      ax.set_ylim(ylim)
+
+  axes[0].set_ylabel("Predicted eye position (deg)", fontsize=12)
+  fig.suptitle(
+      f"Predicted eye position by position bin ({model}; mean ± SEM, units ="
+      f" {unit}s)",
+      fontsize=16,
+      fontweight="bold",
+  )
+  plt.tight_layout(rect=[0, 0, 0.92, 0.95])
+  cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cm), ax=axes, pad=0.02)
+  cbar.set_label("Target speed (deg/s)", fontsize=12)
+
+  if save_path is not None:
+    os.makedirs(save_path, exist_ok=True)
+    plt.savefig(
+        op.join(save_path, filename or f"bin_pred_pos_{model}_{unit}.png"),
+        dpi=300,
+        bbox_inches="tight",
+    )
+  plt.show()
+  
 #========================================================================================
 #Plot predicted vs true traces
 

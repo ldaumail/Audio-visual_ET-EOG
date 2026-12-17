@@ -104,9 +104,9 @@ def feat_gated_lagged(X, e, lags=12):
     G = np.stack([eog * X[:, 2 + e, :], eog * X[:, 4 + e, :], eog * X[:, 6 + e, :]], axis=-1)
     return lagged_features(G, lags)
 
-FEATURES = {"lr_eog": feat_eog, "lr_gated": feat_gated, "lr_lagged": feat_gated_lagged} #"lr_eog": feat_eog, 
+FEATURES = {"lr_eog": feat_eog, "lr_gated": feat_gated, "lr_fir": feat_gated_lagged} #"lr_eog": feat_eog, 
 
-def evaluate(pred, true_norm, true_deg, speed, test_mask, xpos_mean, xpos_std):
+def evaluate(pred, true_norm, true_deg, speed, dir, test_mask, xpos_mean, xpos_std):
     valid = ~test_mask
     p = np.where(valid, pred, np.nan)            # masked COPIES, originals untouched
     t = np.where(valid, true_norm, np.nan)
@@ -114,14 +114,15 @@ def evaluate(pred, true_norm, true_deg, speed, test_mask, xpos_mean, xpos_std):
     per_speed = ch.get_pos_performance_per_speed(p, t, speed, valid=valid, scale=xpos_std)
     summ = ch.per_speed_summary(dict(pred_pos=p, true_pos=t, true_speed=speed), xpos_std)
     bins = ch.rmse_by_position_bin(pred, true_deg, speed, valid, xpos_mean, xpos_std)
-    return overall, per_speed, summ, bins
+    me_bins = ch.me_by_position_bin(pred, true_deg, speed, dir, valid, xpos_mean, xpos_std)
+    return overall, per_speed, summ, bins, me_bins
 
 # ---------- setup ----------
 participants = sorted(participants)              # fixed order
 MODELS = ["cnn", *FEATURES.keys()]
 n_subj, n_cvit, n_speeds = len(participants), 5, 16
 
-summary_rows, bin_rmse_rows, abl_rows = [], [], []
+summary_rows, bin_rmse_rows, bin_me_rows, pred_bin_rows, abl_rows = [], [], [], [], []
 perf_overall = {}          # perf_overall[duration][model] -> (n_subj, n_cvit)
 perf_speed = {}            # perf_speed[duration][model]   -> (n_subj, n_speeds, n_cvit)
 preds = {}                 # preds[duration][model] -> list of unmasked predictions
@@ -144,6 +145,7 @@ for it in range(n_cvit):
 
         X_train, x_pos_train = [all_X[train_idx], all_x_pos[train_idx]] #crop to duration desired
         X_test,  x_pos_test  = [all_X[test_idx],  all_x_pos[test_idx]]
+        dir_train, dir_test = [all_x_dir[train_idx], all_x_dir[test_idx]]
         x_speed_train, x_speed_test = all_x_speed[train_idx], all_x_speed[test_idx]
         X_train, X_test = X_train.copy(), X_test.copy()      # crop returns views
 
@@ -189,12 +191,12 @@ for it in range(n_cvit):
             if name in ("lr_gated", "lr_eog"):
                 pred_by_model[name] = ch.fit_predict_lr(fn, X_train, y_train_norm, ~train_mask, X_test)
                                             
-            elif name in ("lr_lagged"):
+            elif name in ("lr_fir"):
                 pred_by_model[name] = ch.fit_predict_ridge(fn, X_train, y_train_norm, ~train_mask, X_test)
 
         # ---------- evaluation (same data, same mask, same metrics for all) ----------
         for name, pred in pred_by_model.items():
-            overall, per_sp, summ, bins = evaluate(pred, y_test_norm, x_pos_test, x_speed_test, test_mask, xpos_mean, xpos_std)
+            overall, per_sp, summ, bins, me_bins = evaluate(pred, y_test_norm, x_pos_test, x_speed_test, dir_test, test_mask, xpos_mean, xpos_std)
             perf_overall[name][t, it] = overall
             perf_speed[name][t, :, it] = per_sp
             for speed, metrics in summ.items():
@@ -204,6 +206,28 @@ for it in range(n_cvit):
             for r in bins:
                 bin_rmse_rows.append(dict(model=name, iteration=it,
                                             participant=test_participant, **r))
+            for m in me_bins:
+                bin_me_rows.append(dict(model=name, iteration=it,
+                            participant=test_participant, **m))
+            # Inside: for name, pred in pred_by_model.items():
+            pred_bins = ch.pred_by_position_bin(
+                pred,
+                x_pos_test,
+                x_speed_test,
+                dir_test,
+                ~test_mask,
+                xpos_mean,
+                xpos_std,
+            )
+            for pb in pred_bins:
+                pred_bin_rows.append(
+                    dict(
+                        model=name,
+                        iteration=it,
+                        participant=test_participant,
+                        **pb,
+                    )
+                )
             preds[name].append(pred.copy())
 
         true_list.append(y_test_norm); speed_list.append(x_speed_test); mask_list.append(test_mask)
@@ -213,7 +237,9 @@ preds["true_speed"] = np.concatenate(speed_list)
 preds["test_mask"]  = np.concatenate(mask_list)
 
 summary_df = pd.DataFrame(summary_rows)
+bin_pred_df = pd.DataFrame(pred_bin_rows)
 bin_rmse_df = pd.DataFrame(bin_rmse_rows)
+bin_me_df = pd.DataFrame(bin_me_rows)
 abl_df = pd.DataFrame(abl_rows)
 
 # part = (summary_df.groupby(["model", "participant", "speed"], as_index=False)
@@ -250,28 +276,107 @@ import os.path as op
 # ==================
 # Plot binned RMSE per speed across cross-validations/participants
 # ================== 
-import pandas as pd
-# one figure per metric
-mod = 'lr_gated'#'lr_eog' #'lr_gated'#'cnn'
-df = summary_df[summary_df["model"] == mod]
-for m in ["rmse_deg", "r2", "target_sd", "slope", "r"]:
-    ch.plot_summary_metric(df, m, mod, unit="participant",
-                        save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'))
 
 import pandas as pd
 # one figure per metric
 
 ch.plot_bin_rmse_mods(bin_rmse_df, unit="participant",
                     save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'),
-                    filename= "bin_rmse_wieghted_participants_amplitude_all_models.png") #
+                    filename= "bin_rmse_weighted_participants_amplitude_all_models_cnn1.png") #
 
 
-ch.plot_bin_rmse_diff(bin_rmse_df, model_a="cnn", model_b="lr_lagged", metric="rmse_deg",
+ch.plot_bin_rmse_diff(bin_rmse_df, model_a="cnn", model_b="lr_fir", metric="rmse_deg",
     speeds=range(5, 21), unit="participant", cmap="viridis", min_units=3, show_dots=False,
     save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'),
     filename="bin_rmse_weighted_diff_participants_amplitude_all_models.png",
     ylim=None,
 )
+#===========================
+#Direction-specific mean error
+#===========================
+import os, os.path as op
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
+
+def plot_bin_me(me_df, model="cnn", speeds=range(5, 21), unit="participant",
+                cmap="viridis", min_units=3, show_dots=False,
+                dir_labels=None, sharey=True, ylim=None,
+                save_path=None, filename=None):
+    """
+    One subplot per direction. x = position bin center (deg), one line per speed.
+    y = mean error (pred - true, deg). Line = mean across units, band = SEM.
+
+    unit="participant": each participant averaged over CV iterations first.
+    unit="iteration":   each iteration averaged over participants first.
+    min_units: a bin is drawn only if at least this many units contribute.
+    """
+    dir_labels = dir_labels or {0: "Leftward", 1: "Rightward"}
+    speeds = list(speeds)
+    norm = Normalize(vmin=min(speeds), vmax=max(speeds))
+    cm = plt.get_cmap(cmap)
+
+    d0 = me_df[(me_df["model"] == model) & me_df["speed"].isin(speeds)]
+    # average within unit first, so each unit counts once per (dir, speed, bin)
+    df = (d0.groupby(["dir", "speed", "bin", unit], as_index=False)["me_deg"].mean())
+
+    dirs = sorted(df["dir"].unique())
+    fig, axes = plt.subplots(1, len(dirs), sharex=True, sharey=sharey,
+                             squeeze=False, figsize=(7 * len(dirs), 5))
+    axes = axes.flatten()
+
+    for ax, dr in zip(axes, dirs):
+        dd = df[df["dir"] == dr]
+        for sp in speeds:
+            ds = dd[dd["speed"] == sp]
+            if ds.empty:
+                continue
+            st = ds.groupby("bin")["me_deg"].agg(["mean", "std", "count"])
+            st = st[st["count"] >= min_units]
+            if st.empty:
+                continue
+            sem = st["std"] / np.sqrt(st["count"])
+            c = cm(norm(sp))
+            ax.plot(st.index, st["mean"], "-o", color=c, linewidth=1.8, markersize=4)
+            ax.fill_between(st.index, st["mean"] - sem, st["mean"] + sem,
+                            color=c, alpha=0.15, linewidth=0)
+            if show_dots:
+                ax.scatter(ds["bin"], ds["me_deg"], s=10, color=c, alpha=0.4)
+
+        ax.axhline(0, color="gray", linestyle="--", linewidth=1)   # no bias
+        ax.set_title(dir_labels.get(dr, f"dir {dr}"), fontsize=15, fontweight="bold")
+        ax.set_xlabel("Eye position bin center (deg)", fontsize=12)
+        ax.grid(alpha=0.3)
+        if ylim is not None:
+            ax.set_ylim(ylim)
+
+    axes[0].set_ylabel("Mean error: pred − true (deg)", fontsize=12)
+    fig.suptitle(f"Signed prediction error by position bin ({model}; mean ± SEM, "
+                 f"units = {unit}s)", fontsize=16, fontweight="bold")
+    plt.tight_layout(rect=[0, 0, 0.92, 0.95])
+    cbar = fig.colorbar(ScalarMappable(norm=norm, cmap=cm), ax=axes, pad=0.02)
+    cbar.set_label("Target speed (deg/s)", fontsize=12)
+
+    if save_path is not None:
+        os.makedirs(save_path, exist_ok=True)
+        plt.savefig(op.join(save_path, filename or f"bin_me_{model}_{unit}.png"),
+                    dpi=300, bbox_inches="tight")
+    plt.show()
+
+plot_bin_me(bin_me_df, model="lr_fir", save_path= op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'),
+             filename= "bin_me_weighted_participants_amplitude_fir.png")
+#============================
+# Predicted eye position
+#============================
+save_path= op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots')
+ch.plot_bin_pred_pos(
+    bin_pred_df,
+    model="lr_fir",
+    save_path=save_path,
+    filename="bin_pred_pos_weighted_participants_amplitude_lr_fir.png",
+)
+
 #=====================================================
 #Saccades, smooth pursuit, velocity gain
 #=====================================================

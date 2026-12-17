@@ -69,7 +69,7 @@ def feat_gated_lagged(X, e, lags=12):
     G = np.stack([eog * X[:, 2 + e, :], eog * X[:, 4 + e, :], eog * X[:, 6 + e, :]], axis=-1)
     return lagged_features(G, lags)
 
-FEATURES = {"lr_eog": feat_eog, "lr_gated": feat_gated, "lr_lagged": feat_gated_lagged} #"lr_eog": feat_eog, 
+FEATURES = {"lr_eog": feat_eog, "lr_gated": feat_gated, "lr_fir": feat_gated_lagged} #"lr_eog": feat_eog, 
 
 def evaluate(pred, true_norm, true_deg, speed, test_mask, xpos_mean, xpos_std):
     valid = ~test_mask
@@ -87,7 +87,7 @@ MODELS = ["cnn", *FEATURES.keys()]
 n_subj, n_cvit = len(participants), 5
 n_samples = int(2.0 * fs)
 
-offsets_ms = [0, 120, 180, 250, 500]
+offsets_ms = [0, 250, 500, 750, 1000]
 offsets = sorted({int(round(ms * fs / 1000)) for ms in offsets_ms})   # in samples
 max_off = max(offsets)
 L = n_samples - max_off                                               # common window length
@@ -142,7 +142,7 @@ for off in offsets:
             for name, fn in FEATURES.items():
                 if name in ("lr_gated", "lr_eog"):
                     pred_by_model[name] = ch.fit_predict_lr(fn, X_train, y_train_norm, ~train_mask, X_test)
-                elif name == "lr_lagged":
+                elif name == "lr_fir":
                     pred_by_model[name] = ch.fit_predict_ridge(fn, X_train, y_train_norm, ~train_mask, X_test)
 
             for name, pred in pred_by_model.items():
