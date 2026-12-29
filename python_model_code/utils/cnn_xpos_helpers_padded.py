@@ -23,7 +23,7 @@ from torch.utils.data import Dataset
 def load_mat_data_padded(filepath, T_max, fix_dur=1.0, dist=40, fs=2000/16):
     data = sio.loadmat(filepath)
 
-    eog = data['data'][0, 0]['sub01'][0, 0]['eog_filt_xpos'][::16,:,8:10,:] #Downsample 16 times with ::4
+    eog = data['data'][0, 0]['sub01'][0, 0]['eog_xpos'][::16,:,8:10,:] #Downsample 16 times with ::4 eog_filt_xpos
     blink = data['data'][0, 0]['sub01'][0, 0]['blinkTrs'][::16,:,4:6,:]
     saccade = data['data'][0, 0]['sub01'][0, 0]['saccadesTrs'][::16,:,4:6,:]
     pursuit = data['data'][0, 0]['sub01'][0, 0]['pursuitTrs'][::16,:,4:6,:]
@@ -213,10 +213,10 @@ class EOGNet(nn.Module):
         super().__init__()
 
         self.conv1 = nn.Conv1d(n_channels, 16, kernel_size=9, padding=4)
-        # self.conv2 = nn.Conv1d(16, 32, kernel_size=17, padding=8) #kernel_size=17, padding=8
+        self.conv2 = nn.Conv1d(16, 32, kernel_size=17, padding=8) #kernel_size=17, padding=8
 
         # 🔥 correct head
-        self.head = nn.Conv1d(in_channels=16, out_channels=2, kernel_size=1)
+        self.head = nn.Conv1d(in_channels=32, out_channels=2, kernel_size=1)
 
     def forward(self, x):
         # x: (B, channels, T)
@@ -235,7 +235,7 @@ class EOGNet(nn.Module):
         
         # CNN
         x = F.relu(self.conv1(x))   # (B, 16, T) x shape: B = 32, 16, T = 250
-        # x = F.relu(self.conv2(x))   # (B, 32, T) x shape: B = 32, 32, T = 250 
+        x = F.relu(self.conv2(x))   # (B, 32, T) x shape: B = 32, 32, T = 250 
 
         # 🔥 NO flatten
         x = self.head(x)            # (B, 2, T)

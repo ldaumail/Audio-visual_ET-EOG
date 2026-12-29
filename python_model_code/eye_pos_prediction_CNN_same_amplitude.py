@@ -84,14 +84,14 @@ all_subjects = np.concatenate(all_subjects, axis=0)
 #     2.0: int(2.0 * fs),
 # }
 # ---------- feature builders (per eye e; channel layout: 0-1 EOG, 2-3 blink, 4-5 sacc, 6-7 pursuit) ----------
-def feat_eog(X, e):
-    return X[:, e, :][..., None]                                   # (N, T, 1)
+# def feat_eog(X, e):
+#     return X[:, e, :][..., None]                                   # (N, T, 1)
 
-def feat_gated(X, e):                                              # same gating as EOGNet
-    eog = X[:, e, :]
-    return np.stack([eog * X[:, 2 + e, :],
-                     eog * X[:, 4 + e, :],
-                     eog * X[:, 6 + e, :]], axis=-1)               # (N, T, 3)
+# def feat_gated(X, e):                                              # same gating as EOGNet
+#     eog = X[:, e, :]
+#     return np.stack([eog * X[:, 2 + e, :],
+#                      eog * X[:, 4 + e, :],
+#                      eog * X[:, 6 + e, :]], axis=-1)               # (N, T, 3)
 
 def lagged_features(F, lags=12):
     """F: (N, T, C) -> (N, T, C*(2*lags+1)), zero-padded at the edges like the CNN."""
@@ -104,7 +104,7 @@ def feat_gated_lagged(X, e, lags=12):
     G = np.stack([eog * X[:, 2 + e, :], eog * X[:, 4 + e, :], eog * X[:, 6 + e, :]], axis=-1)
     return lagged_features(G, lags)
 
-FEATURES = {"lr_eog": feat_eog, "lr_gated": feat_gated, "lr_fir": feat_gated_lagged} #"lr_eog": feat_eog, 
+FEATURES = {"lr_fir": feat_gated_lagged} #"lr_eog": feat_eog, "lr_gated": feat_gated,
 
 def evaluate(pred, true_norm, true_deg, speed, dir, test_mask, xpos_mean, xpos_std):
     valid = ~test_mask
@@ -122,14 +122,12 @@ participants = sorted(participants)              # fixed order
 MODELS = ["cnn", *FEATURES.keys()]
 n_subj, n_cvit, n_speeds = len(participants), 5, 16
 
+
 summary_rows, bin_rmse_rows, bin_me_rows, pred_bin_rows, abl_rows = [], [], [], [], []
 perf_overall = {}          # perf_overall[duration][model] -> (n_subj, n_cvit)
 perf_speed = {}            # perf_speed[duration][model]   -> (n_subj, n_speeds, n_cvit)
 preds = {}                 # preds[duration][model] -> list of unmasked predictions
 training_loss = {}
-
-# for duration, n_samples in sequence_lengths.items():
-#     print(f"\n=== Training with {duration:.1f} s sequences ===")
 
 perf_overall = {m: np.full((n_subj, n_cvit), np.nan) for m in MODELS}
 perf_speed   = {m: np.full((n_subj, n_speeds, n_cvit), np.nan) for m in MODELS}
@@ -279,16 +277,16 @@ import os.path as op
 
 import pandas as pd
 # one figure per metric
-
+bin_rmse_df = bin_rmse_df[bin_rmse_df["model"].isin(["cnn", "lr_fir"])]
 ch.plot_bin_rmse_mods(bin_rmse_df, unit="participant",
                     save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'),
-                    filename= "bin_rmse_weighted_participants_amplitude_all_models_cnn1.png") #
+                    filename= "bin_rmse_weighted_participants_amplitude_cnn2_fir.png") #
 
 
 ch.plot_bin_rmse_diff(bin_rmse_df, model_a="cnn", model_b="lr_fir", metric="rmse_deg",
     speeds=range(5, 21), unit="participant", cmap="viridis", min_units=3, show_dots=False,
     save_path=op.join('/Users', 'ldaumail3', 'Documents', 'research', 'eyetracking_EOG', 'Audio_Visual_EOG-main', 'analysis_plots'),
-    filename="bin_rmse_weighted_diff_participants_amplitude_all_models.png",
+    filename="bin_rmse_weighted_diff_participants_amplitude_cnn2_fir.png",
     ylim=None,
 )
 #===========================
